@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SumerAvera — Verify before you pay</title>
+<meta name="description" content="SumerAvera is a fraud detection and mitigation protocol built around ground-truth verification. Every claim packet is verified before it is recorded. Demonstrated on healthcare claims.">
+<style>
+  :root{
+    --ink:#111114;
+    --ink-soft:#2a2a30;
+    --paper:#ffffff;
+    --paper-warm:#f7f6f3;
+    --line:#e3e1dc;
+    --muted:#5c5c64;
+    --green:#22c55e;
+    --green-dark:#15803d;
+    --accent:#0f3d24;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    color:var(--ink);
+    background:var(--paper);
+    line-height:1.6;
+    font-size:17px;
+  }
+  a{color:var(--green-dark)}
+  a:hover{text-decoration-thickness:2px}
+  .wrap{max-width:960px;margin:0 auto;padding:0 20px}
+
+  /* ---- header ---- */
+  header.site{
+    background:var(--ink);
+    color:#f2f2f0;
+    position:sticky;top:0;z-index:10;
+    border-bottom:3px solid var(--green);
+  }
+  header.site .wrap{
+    display:flex;align-items:center;gap:24px;flex-wrap:wrap;
+    padding-top:14px;padding-bottom:14px;
+  }
+  .brand{font-size:1.35rem;font-weight:800;letter-spacing:.02em;color:#fff;text-decoration:none}
+  .brand span{color:var(--green)}
+  nav.main{margin-left:auto;display:flex;gap:18px;flex-wrap:wrap}
+  nav.main a{
+    color:#cfcfd4;text-decoration:none;font-size:.92rem;font-weight:600;
+  }
+  nav.main a:hover{color:#fff}
+  nav.main a.github{color:var(--green)}
+
+  /* ---- hero ---- */
+  .hero{background:var(--ink);color:#f2f2f0;padding:64px 0 56px}
+  .hero .eyebrow{
+    text-transform:uppercase;letter-spacing:.14em;font-size:.8rem;
+    color:var(--green);font-weight:700;margin:0 0 14px;
+  }
+  .hero h1{font-size:2.6rem;line-height:1.15;margin:0 0 18px;max-width:640px}
+  .hero p.lede{font-size:1.15rem;color:#d8d8dc;max-width:680px;margin:0 0 28px}
+  .cta-row{display:flex;gap:14px;flex-wrap:wrap}
+  .btn{
+    display:inline-block;padding:12px 22px;border-radius:6px;
+    font-weight:700;text-decoration:none;font-size:1rem;
+  }
+  .btn-primary{background:var(--green);color:#06210f}
+  .btn-primary:hover{background:#4ade80}
+  .btn-ghost{border:1px solid #55555e;color:#f2f2f0}
+  .btn-ghost:hover{border-color:#fff}
+
+  /* ---- stat strip ---- */
+  .stats{
+    display:grid;grid-template-columns:repeat(5,1fr);gap:1px;
+    background:var(--line);border:1px solid var(--line);border-radius:8px;
+    overflow:hidden;margin:-26px 0 0;position:relative;
+  }
+  .stat{background:var(--paper);padding:18px 14px;text-align:center}
+  .stat .num{font-size:1.7rem;font-weight:800;line-height:1.1}
+  .stat .num.good{color:var(--green-dark)}
+  .stat .lbl{font-size:.82rem;color:var(--muted);margin-top:4px;line-height:1.35}
+  .stat-note{
+    text-align:center;font-size:.85rem;color:var(--muted);
+    margin:10px 0 0;
+  }
+
+  /* ---- sections ---- */
+  section{padding:56px 0}
+  section.tinted{background:var(--paper-warm)}
+  h2{font-size:1.7rem;line-height:1.25;margin:0 0 8px}
+  .kicker{
+    text-transform:uppercase;letter-spacing:.12em;font-size:.78rem;
+    color:var(--green-dark);font-weight:700;margin:0 0 6px;
+  }
+  section p{max-width:720px}
+  .quote{
+    font-size:1.3rem;font-weight:700;line-height:1.4;
+    border-left:4px solid var(--green);padding-left:18px;margin:28px 0;
+    max-width:640px;
+  }
+  .src{font-size:.85rem;color:var(--muted)}
+  ul.tight{max-width:720px;padding-left:22px}
+  ul.tight li{margin-bottom:8px}
+
+  /* ---- demo table ---- */
+  table{
+    width:100%;max-width:720px;border-collapse:collapse;margin:22px 0;
+    font-size:.98rem;
+  }
+  th,td{padding:11px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+  th{background:var(--paper-warm);font-size:.85rem;text-transform:uppercase;letter-spacing:.06em}
+  td.num{font-weight:700;white-space:nowrap}
+  td.num.good{color:var(--green-dark)}
+
+  /* ---- gates ---- */
+  .gates{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:26px}
+  .gate{
+    border:1px solid var(--line);border-radius:8px;padding:20px;
+    background:var(--paper);
+  }
+  .gate h3{margin:0 0 4px;font-size:1.08rem}
+  .gate .tag{
+    display:inline-block;font-size:.75rem;font-weight:800;letter-spacing:.08em;
+    text-transform:uppercase;padding:2px 8px;border-radius:4px;margin-bottom:10px;
+  }
+  .tag-g1{background:#e7f7ee;color:var(--green-dark)}
+  .tag-g2{background:#e7f7ee;color:var(--green-dark)}
+  .tag-g3{background:#fff8db;color:#7a5b00}
+  .gate p{font-size:.95rem;margin:0}
+  .gate .verdict{font-weight:700;margin-top:10px;font-size:.95rem}
+
+  /* ---- badges (protocol's own language) ---- */
+  .badge{
+    display:inline-flex;align-items:center;gap:6px;
+    background:var(--ink);color:#fff;border-radius:999px;
+    padding:2px 10px 2px 8px;font-size:.8rem;font-weight:700;
+    vertical-align:middle;white-space:nowrap;
+  }
+  .badge .dot{width:9px;height:9px;border-radius:50%;background:var(--green);display:inline-block}
+  .legend{font-size:.9rem;color:var(--muted);margin-top:18px}
+
+  /* ---- pilot / fee cards ---- */
+  .cards{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:26px}
+  .card{
+    border:1px solid var(--line);border-radius:8px;padding:24px;
+    background:var(--paper);
+  }
+  .card h3{margin:0 0 8px;font-size:1.15rem}
+  .card p{font-size:.97rem}
+  .card .big{font-size:1.5rem;font-weight:800;line-height:1.2;margin:6px 0 10px}
+  .fine{font-size:.88rem;color:var(--muted)}
+
+  footer{
+    background:var(--ink);color:#b9b9bf;padding:36px 0 44px;font-size:.92rem;
+  }
+  footer a{color:#e8e8ea}
+  footer .name{color:#fff;font-weight:800;font-size:1.1rem}
+  footer .name span{color:var(--green)}
+  footer p{margin:6px 0;max-width:720px}
+
+  @media (max-width:720px){
+    .hero h1{font-size:2rem}
+    .stats{grid-template-columns:repeat(2,1fr)}
+    .stat:last-child{grid-column:1 / -1}
+    .gates,.cards{grid-template-columns:1fr}
+    nav.main{margin-left:0}
+    section{padding:40px 0}
+  }
+</style>
+</head>
+<body>
+
+<header class="site">
+  <div class="wrap">
+    <a class="brand" href="#top">Sumer<span>Avera</span></a>
+    <nav class="main">
+      <a href="#problem">The problem</a>
+      <a href="#demo">The demo</a>
+      <a href="#how">How it works</a>
+      <a href="#pilot">Pilot</a>
+      <a href="#fee">Fee &amp; license</a>
+      <a href="#contact">Contact</a>
+      <a class="github" href="https://github.com/jjrodz2222-create/sumeravera-protocol">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<div class="hero" id="top">
+  <div class="wrap">
+    <p class="eyebrow">SumerAvera Protocol &middot; Version 2.5.0</p>
+    <h1>Verify before you pay.</h1>
+    <p class="lede">SumerAvera is a fraud detection and mitigation protocol built around one
+    discipline: ground-truth verification. Every claim packet is verified &mdash;
+    authentic, fresh, and not replayed &mdash; before it is recorded, and the
+    submitting provider is screened against the HHS-OIG List of Excluded
+    Individuals/Entities. Demonstrated on healthcare claims.</p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="#demo">See the measured results</a>
+      <a class="btn btn-ghost" href="#pilot">Run a 30-day shadow pilot</a>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="stats" role="list" aria-label="Measured demo results">
+    <div class="stat" role="listitem"><div class="num">552</div><div class="lbl">fraud items in the demo run</div></div>
+    <div class="stat" role="listitem"><div class="num good">500</div><div class="lbl">stopped before payout (90.6%)</div></div>
+    <div class="stat" role="listitem"><div class="num">52</div><div class="lbl">held for secondary review</div></div>
+    <div class="stat" role="listitem"><div class="num good">0</div><div class="lbl">missed</div></div>
+    <div class="stat" role="listitem"><div class="num good">0</div><div class="lbl">false positives, of 490 legitimate</div></div>
+  </div>
+  <p class="stat-note">Measured demo run, 21 November 2026 &mdash; 1,152 packets, 1,042 items.
+  Held is not stopped: Gate 3 never excludes. 500 stopped + 52 held = 552 accounted for.</p>
+</div>
+
+<section id="problem">
+  <div class="wrap">
+    <p class="kicker">The problem</p>
+    <h2>Most fraud is caught after the money is gone &mdash; if it is caught at all.</h2>
+    <p>U.S. insurance fraud runs about <strong>$308.6 billion a year</strong>
+    (Coalition Against Insurance Fraud, 2022), about <strong>$900 per American</strong>,
+    with healthcare accounting for about <strong>$105 billion</strong> of it.
+    Worldwide, fraud runs over <strong>$5.5 trillion a year</strong> (ACFE, 2026).
+    Checking a claim before it pays, against ground truth, is the gap.</p>
+    <p class="quote">One plus one will never be three. A verified two stays a two.</p>
+    <p>The failure SumerAvera exists to prevent is an unverified value travelling
+    as if it had been proven. Verification is not an administrative afterthought
+    here &mdash; it is the precondition. A claim that cannot produce proof does
+    not move.</p>
+  </div>
+</section>
+
+<section id="demo" class="tinted">
+  <div class="wrap">
+    <p class="kicker">The demo &mdash; measured, not projected</p>
+    <h2>What the protocol did, on a live run</h2>
+    <p>On 21 November 2026 the real protocol ran behind a live gateway and
+    1,152 labeled packets were sent through it. Claim payloads were synthetic;
+    provider identities were real records from the HHS-OIG List of Excluded
+    Individuals/Entities (LEIE). Every number below comes from that run.</p>
+    <table>
+      <tr><th scope="col">Measure</th><th scope="col">Result</th></tr>
+      <tr><td>Fraud items in the run</td><td class="num">552</td></tr>
+      <tr><td>Stopped before payout</td><td class="num good">500 (90.6%)</td></tr>
+      <tr><td>Held for secondary review (Gate 3)</td><td class="num">52</td></tr>
+      <tr><td>Missed</td><td class="num good">0</td></tr>
+      <tr><td>False positives</td><td class="num good">0 of 490 legitimate</td></tr>
+      <tr><td>Exact name fraud stopped (Gate 2)</td><td class="num good">65 of 65</td></tr>
+      <tr><td>Fuzzy name fraud held (Gate 3)</td><td class="num good">52 of 52, none accepted</td></tr>
+      <tr><td>Ledger entries, chain valid at end</td><td class="num">490</td></tr>
+      <tr><td>LEIE reference data behind the check</td><td class="num">84,224 records &middot; 9,023 with an NPI &middot; 8,844 distinct NPIs</td></tr>
+      <tr><td>Formal specification</td><td class="num">TLA+ model-checked, 297 states, 0 violations</td></tr>
+    </table>
+    <p class="src">Full per-packet records and method are in the demo report in the
+    public repository. The demo covers known rule violations only &mdash; not
+    novel or zero-day anomalies &mdash; and no catch rate on real claims has been
+    measured yet.</p>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <p class="kicker">How it works</p>
+    <h2>Three gates, one ledger, fail closed</h2>
+    <p>Each packet passes the gates in order. Anything the protocol cannot verify
+    is not recorded.</p>
+    <div class="gates">
+      <div class="gate">
+        <span class="tag tag-g1">Gate 1</span>
+        <h3>On-device verification</h3>
+        <p>Every packet proves its signature (HMAC-SHA-256), its freshness
+        (65 seconds past / 5 seconds future), and that its nonce has never been
+        seen. A replay is rejected &mdash; including after a restart.</p>
+        <p class="verdict">Fail closed: no key, no start.</p>
+      </div>
+      <div class="gate">
+        <span class="tag tag-g2">Gate 2</span>
+        <h3>Exact match</h3>
+        <p>The submitting provider is checked exactly against LEIE, by NPI or by
+        name. An exact match against an excluded provider is excluded.</p>
+        <p class="verdict">Exact match &rarr; EXCLUDED.</p>
+      </div>
+      <div class="gate">
+        <span class="tag tag-g3">Gate 3</span>
+        <h3>Fuzzy match</h3>
+        <p>A near-match &mdash; a typo in a name or date, a shortened first name
+        &mdash; is held for secondary review. It is never excluded and never
+        accepted on the spot.</p>
+        <p class="verdict">Near-match &rarr; REVIEW only.</p>
+      </div>
+    </div>
+    <p style="margin-top:28px"><strong>The ledger.</strong> Every accepted packet is
+    appended to a SHA-256 hash-chained ledger. Only verified traffic is recorded,
+    and tampering with the record is detectable. The core invariant,
+    <em>EdgeFirstInvariance</em>, is TLA+ model-checked &mdash; 297 states,
+    0 violations. Model-checked only: the specification is small and models
+    nonce replay only.</p>
+    <p><strong>Measured performance, November 2026.</strong> Edge guardian
+    26,452.5 verifications per second (0.038&nbsp;ms); core ingress 15,401 per
+    second (0.065&nbsp;ms). Test suite 88 of 88 passing in both repositories;
+    invariant audit 13 of 13. Concurrent-writer load test: 1,512,000 of 1,512,000
+    successes, 0 errors. Malformed packets: 200 of 200 rejected.</p>
+  </div>
+</section>
+
+<section id="pilot" class="tinted">
+  <div class="wrap">
+    <p class="kicker">The pilot</p>
+    <h2>A shadow pilot: 30 days, read-only, nothing to lose</h2>
+    <p>SumerAvera runs as a shadow layer beside your claims. You provide a
+    historical or mirrored claim stream; we run the check and return a signed
+    report &mdash; what would have been stopped, held, and missed, with the
+    ledger to prove it. It never touches your live production database and never
+    replaces a system.</p>
+    <p><strong>You pay nothing unless fraud is stopped before payout.</strong>
+    No seat fee, no subscription, no upfront cost.</p>
+    <p class="src">Contact: <a href="mailto:jjrodz2222@gmail.com">jjrodz2222@gmail.com</a></p>
+  </div>
+</section>
+
+<section id="fee">
+  <div class="wrap">
+    <p class="kicker">Fee &amp; license</p>
+    <h2>Paid only when it works</h2>
+    <div class="cards">
+      <div class="card">
+        <h3>The fee</h3>
+        <p class="big">30% of the provable amount verifiably saved</p>
+        <p>Earned <strong>only</strong> when fraud is detected, verified,
+        <strong>and</strong> stopped before payout. Detection after the money has
+        left earns no fee. The amount that would have been lost stays with you.</p>
+      </div>
+      <div class="card">
+        <h3>The license</h3>
+        <p class="big">$5 per node, one time</p>
+        <p>Source-visible under the SumerAvera Perpetual Edge Node License v1.0.
+        One license covers one physical machine, container, or vehicle edge unit.
+        No subscription, no phone-home verification, no remote deactivation.</p>
+      </div>
+    </div>
+    <p class="fine" style="margin-top:18px">The protocol is source-visible for
+    inspection; commercial use, service, and results are paid. The software is
+    provided &ldquo;as is&rdquo;, without warranty of any kind.</p>
+  </div>
+</section>
+
+<section id="verified" class="tinted">
+  <div class="wrap">
+    <p class="kicker">Verified, not claimed</p>
+    <h2>Every number on this page comes from a measured run</h2>
+    <p>Specified targets are never presented as measured results. Each figure
+    above is labelled with the run it came from, and the demo report in the
+    public repository carries the full per-packet records. Where this page states
+    a projection &mdash; what the protocol would have done against reported
+    totals &mdash; the framing is: <em>&ldquo;Imagine if this protocol had been
+    enacted at the time when this report was made, this is what it would have
+    done &mdash; based on the numbers that our simulations and testing have
+    shown.&rdquo;</em> A projection is not a measured real-claims catch rate.</p>
+    <p>What the demo does <strong>not</strong> show: real fraud detection on real
+    claims (the payloads were synthetic); novel or zero-day anomalies; a public
+    deployment, which does not exist yet. The protocol verifies packet integrity
+    and provider identity &mdash; not whether a claim is medically true.</p>
+    <p class="legend"><span class="badge"><span class="dot"></span>V</span>&nbsp;
+    V means verified: the claim was checked against a dated run or the record.
+    Words are never colored; the badge carries the status.</p>
+  </div>
+</section>
+
+<section id="contact">
+  <div class="wrap">
+    <p class="kicker">Contact</p>
+    <h2>Talk to us</h2>
+    <p>Email: <a href="mailto:jjrodz2222@gmail.com">jjrodz2222@gmail.com</a></p>
+    <p>Public repository:
+    <a href="https://github.com/jjrodz2222-create/sumeravera-protocol">github.com/jjrodz2222-create/sumeravera-protocol</a>
+    &mdash; technical discussion through GitHub Issues there.</p>
+    <p>Private core:
+    <a href="https://github.com/jjrodz2222-create/sumeravera-protocol-core">SumerAvera Protocol Core</a>
+    (private repository).</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p class="name">Sumer<span>Avera</span></p>
+    <p>Samaria + Veritas &mdash; truth. The truth is ours.</p>
+    <p>SumerAvera Protocol, version 2.5.0. &copy; 2026 John Jamie Rodriguez.</p>
+  </div>
+</footer>
+
+</body>
+</html>
