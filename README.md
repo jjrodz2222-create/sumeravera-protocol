@@ -188,13 +188,6 @@ chains valid; ledger-only throughput 6.3–9.3k writes per second. Across all
 six post-fix matrices (20–22 November, VM and Chromebook, both trees):
 **1,512,000 of 1,512,000 successes, 0 errors**.
 
-### Value
-
-Replacement cost of what has actually been built (not concepts) was estimated at
-roughly $50,000 to $150,000, the protocol being the bulk of it, discounted for the
-rework still owed. Market value is near zero pre-revenue, until a paying pilot exists.
-**The work is not for sale at any price.**
-
 ## Industry bottlenecks vs what the repository fixes or replaces
 
 The bottlenecks below are stated only as the failure modes the protocol's results
