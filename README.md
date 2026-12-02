@@ -32,11 +32,11 @@ The numbers that stand out. Each is labelled Measured, Measured (demo), or Speci
 
 The fraud-detection figures below are demo results: claim payloads are synthetic. No catch rate on real claims has been measured.
 
-- **115,313 verifications per second** — edge guardian, single-threaded,
-  0.009 ms per frame (Measured, 20 November 2026, 4-CPU VM, Python 3.12,
+- **26,452.5 verifications per second** — edge guardian, single-threaded,
+  0.038 ms per packet (Measured, 27 November 2026, 4-CPU VM, Python 3.12,
   `benchmark.py`).
-- **10,593 verifications per second** — core ingress, single-threaded,
-  0.094 ms per verified packet (Measured, 20 November 2026, 4-CPU VM,
+- **15,401 verifications per second** — core ingress, single-threaded,
+  0.065 ms per verified packet (Measured, 27 November 2026, 4-CPU VM,
   Python 3.12).
 - **15,000–30,000 ledger writes per second on the VM, 8,800–10,400 on the Chromebook, 372.7 bytes per recorded state** —
   the ledger costs less than 400 bytes a state; the write rate varies run to run
@@ -201,8 +201,8 @@ Fraud is in the trillions and expected to grow.
 - **Verification latency from probabilistic administrative layers.** Layers that
   estimate, score, or sample instead of verifying add delay and leave the answer
   uncertain. The protocol answers every packet with a verification, not an estimate:
-  115,313 verifications per second at the edge, 10,593 per second at core ingress
-  (Measured, 20 November 2026, 4-CPU VM, Python 3.12).
+  26,452.5 verifications per second at the edge, 15,401 per second at core ingress
+  (Measured, 27 November 2026, 4-CPU VM, Python 3.12).
 - **Assumed proxies treated as verified measurements.** An assumed proxy, used as a
   base metric, compounds downstream every time it is treated as a verified
   measurement. The protocol keeps verified, measured, specified, and open apart, and a
