@@ -9,6 +9,18 @@ import hashlib
 os.environ.setdefault("SUMERAVERA_SECRET_KEY", "K" * 32)
 
 from sumeravera_core import verify_ingress_packet, SHARED_SECRET
+from watchlist import Watchlist
+
+# These checks exercise the core verify path without identity
+# screening and without a ledger record. Both are explicit choices
+# (fail-closed, 2026-12-09): screening off via Watchlist.disabled(),
+# no ledger via allow_no_ledger=True. Neither is a silent default.
+
+def _verify(payload, sig, nonce, ts):
+    return verify_ingress_packet(
+        payload, sig, nonce, ts,
+        watchlist=Watchlist.disabled(), allow_no_ledger=True,
+    )
 
 def run_tests():
     print("[*] Running SumerAvera Core Integration Tests...")
@@ -21,11 +33,11 @@ def run_tests():
     sig = hmac.new(SHARED_SECRET, msg, hashlib.sha256).hexdigest()
 
     # Test 1: Valid Ingress
-    assert verify_ingress_packet(payload, sig, nonce, ts), "Test 1 Failed: Valid packet rejected"
+    assert _verify(payload, sig, nonce, ts), "Test 1 Failed: Valid packet rejected"
     print("  [PASS] Test 1: Legitimate ingress verified.")
 
     # Test 2: Replay Attack (Same nonce)
-    assert not verify_ingress_packet(payload, sig, nonce, ts), "Test 2 Failed: Replay packet accepted"
+    assert not _verify(payload, sig, nonce, ts), "Test 2 Failed: Replay packet accepted"
     print("  [PASS] Test 2: Replay attack rejected.")
 
     # Test 3: Stale Drift Packet (> 300s old)
@@ -33,7 +45,7 @@ def run_tests():
     old_nonce = f"old_nonce_{int(old_ts)}"
     old_msg = f"{old_nonce}:{int(old_ts)}:".encode("utf-8") + payload
     old_sig = hmac.new(SHARED_SECRET, old_msg, hashlib.sha256).hexdigest()
-    assert not verify_ingress_packet(payload, old_sig, old_nonce, old_ts), "Test 3 Failed: Stale packet accepted"
+    assert not _verify(payload, old_sig, old_nonce, old_ts), "Test 3 Failed: Stale packet accepted"
     print("  [PASS] Test 3: Stale timestamp rejected.")
 
     print("[SUCCESS] All SumerAvera Core verification tests passed.")

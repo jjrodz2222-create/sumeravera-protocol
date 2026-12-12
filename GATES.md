@@ -81,14 +81,15 @@ which is staged and recorded. REVIEW counts as NOT verified, so
 |---|---|---|---|
 | CLEAR    | No identity match (or screening off) | 200 + ledger entry | STABLE / REBALANCING by drift, ledger entry |
 | EXCLUDED | Exact identity match, or integrity failure (reason says which) | 401 | QUARANTINE (403) |
-| REVIEW   | Near-match held for secondary review | 202, no ledger entry | REBALANCING (202), no ledger entry |
+| REVIEW   | Near-match, or screening / ledger data unavailable, held for secondary review | 202, no ledger entry | REBALANCING (202), no ledger entry |
 
 EXCLUDED covers both identity exclusion and integrity failure; the
 reason string distinguishes them (`npi_excluded`, `name_exact`,
 `bad_signature`, `replay`, `stale_timestamp`, ...). REVIEW reasons
 are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
 `fuzzy_firstname_initial`, `fuzzy_lastname_similar`,
-`fuzzy_busname_similar`, and `name_zip_mismatch`.
+`fuzzy_busname_similar`, `name_zip_mismatch`,
+`screening_unavailable`, and `ledger_unavailable`.
 
 ## Design rules
 
@@ -100,12 +101,24 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     near-identical birth date. The protocol cannot tell those apart,
     so it holds the packet for a human (or a downstream review queue)
     instead of silently dropping a legitimate claim.
-  * Unconfigured = screening off. With no list files, Gates 2 and 3
-    are no-ops and the protocol behaves exactly as before (fail-open
-    for identity, fail-closed for integrity).
+  * Unconfigured is unavailable, not off. With no list files
+    configured, or a configured list file that cannot be read or
+    loads zero entries, the screening data is UNAVAILABLE and a
+    claim carrying identity that component would have screened is
+    HELD (REVIEW / "screening_unavailable"), never cleared
+    (fail-closed, 2026-12-09, Historical Fraud Replay 001). Screening
+    is off only by explicit choice (``Watchlist.disabled()``). A
+    component with no configured path is off -- one component can be
+    on while the other is off -- but data that was configured and
+    then went away is a failure, not an off-state. Likewise a
+    verification with no ledger connection and no explicit no-ledger
+    mode is HELD (REVIEW / "ledger_unavailable"), never verified
+    without a trail.
   * One source of truth for the check order.
     `sumeravera_core._screen_ingress_packet` runs the full sequence
-    (window -> key -> HMAC -> identity -> replay -> ledger);
+    (window -> key -> HMAC -> identity -> ledger availability ->
+    replay check -> atomic nonce claim -> ledger append by the claim
+    holder only -> claim commit);
     `verify_ingress_packet` (boolean) and `screen_ingress_packet`
     (verdict) are thin wrappers over it, so the two can never drift
     apart. `screen_ingress_packet` lives in `sumeravera_core.py`
@@ -113,6 +126,17 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     primitives that live there; `gates.py` holds only the
     identity-screening verdicts (Gate 2 exact via
     `watchlist.screen_exact`, Gate 3 fuzzy).
+  * One authorization, one committed record. The nonce claim is an
+    atomic INSERT taken before the ledger append: exactly one
+    concurrent presentation of a nonce wins it and appends; every
+    other presentation is rejected as a replay before appending, and
+    the rejected attempt is recorded in the separate
+    `rejected_attempts` audit in the nonce store -- never as an
+    entry in the verification ledger. If the append fails, the claim
+    is released and the packet can be re-presented. Process death
+    between claim and commit leaves the nonce blocked until the
+    300s prune: fail-closed, at an availability cost for that one
+    nonce (2026-12-11).
   * A held packet never enters the verified ledger. REVIEW is
     verified=False on both paths, including Gate 1's REBALANCING
     tier for REVIEW (which records no ledger entry, unlike drifted
@@ -121,3 +145,73 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     the identity check runs, so a held or quarantined packet's nonce
     IS consumed there (unlike POST /verify). The packet still never
     reaches the ledger either way.
+
+## Idempotent retry — one permanent ID per payment (2026-12-12)
+
+A retry retrieves the original decision; it never makes a second
+one. The nonce is the permanent payment ID (`payment_id` on every
+core receipt, including POST /verify). The claim binds the ID to
+the exact packet (SHA-256 over device, nonce, timestamp, payload,
+stored on the nonce row and in the ledger entry). The ledger entry
+is the durable authorization record; the receipt
+(`ledger_seq`/`ledger_hash`) is read back from it.
+
+- Same ID, same packet, committed entry exists (lost ack): CLEAR
+  `idempotent_retrieval`, `retrieved=True`, original
+  seq/hash, NO new ledger entry, NO new authorization. The
+  retrieval is audited in `rejected_attempts` as
+  `idempotent_retrieval` so it never reads as a second
+  authorization.
+- Same ID, claimed but no committed entry (crash window, commit
+  outcome unknown): REVIEW `reconciliation_required`, held until
+  an operator reconciles it. Never a fresh authorization to
+  clear the uncertainty; never EXCLUDED-as-fraud.
+- Same ID, different packet: EXCLUDED `replay_payload_mismatch`,
+  no receipt, audited. A captured ID cannot retrieve another
+  payment's decision.
+- Processor carry-through: if a separate processor actually moves
+  the money, the same payment ID must be carried to it as its
+  idempotency key. A ledger recording one authorization does not,
+  by itself, guarantee only one transfer; the guarantee holds
+  only when every downstream instruction is deduplicated on the
+  same permanent ID.
+
+### Durable payment identity (2026-12-12)
+
+Payment identity outlives the 300s nonce cache. The cache
+(`seen_nonces`) is only the short-window replay layer and is
+pruned; two permanent records are not:
+
+- `payment_identities` (nonce store, never pruned): one row per
+  payment ID ever claimed, with packet binding and
+  claimed/committed state, written in the same transaction as the
+  claim. A known-failed append releases it (the identity is
+  genuinely unused); a crash does not.
+- `state_ledger.payment_id` under a UNIQUE index: the ledger
+  itself refuses a second committed entry for one payment ID,
+  whatever path appends it. Non-payment entries keep
+  `payment_id` NULL and are unaffected. Pre-existing ledgers are
+  migrated (column added, payment IDs backfilled from payloads);
+  if history already holds two entries for one payment ID,
+  initialization fails closed for operator reconciliation rather
+  than dropping the guarantee.
+
+So after the cache prunes: an aged committed identity retrieves
+its original receipt (same packet) or rejects
+(`replay_payload_mismatch`, different packet); an aged
+claimed-unknown identity holds REVIEW `reconciliation_required`.
+An older or uncertain identity never re-authorizes as new.
+
+### Read-only receipt contract (2026-12-12)
+
+A retrieved receipt is read-only evidence of the original
+decision, not a new payment instruction. This is
+machine-readable on every receipt (`ScreeningResult` and the
+POST /verify response): `instruction="authorize_once"` appears
+only on the original CLEAR that wrote the ledger entry;
+`instruction="none_retrieval"` (with `retrieved=True`) marks a
+retrieved receipt; every non-CLEAR verdict carries
+`instruction="none"`. Consumers and processors must key on
+`payment_id` and treat a retrieval as no new instruction.
+Processor behavior is unverified; the tests stop at the ledger,
+and actual money movement is not claimed.

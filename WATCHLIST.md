@@ -19,8 +19,9 @@ that claim is quarantined on both ingress paths.
     `P|LASTNAME|FIRSTNAME|DOB|ZIP` (ZIP may be empty) for people,
     `B|BUSNAME|STATE` for businesses.
 - Coverage (2026-11-20 download, 84,224 LEIE rows): **8,844 distinct
-  NPIs** in `watchlist.txt`; **~70,700 person keys and ~2,800
-  business keys** in `watchlist-names.txt`. NPI-only matching covered
+  NPIs** in `watchlist.txt`; **78,794 person keys and 3,493
+  business keys** in `watchlist-names.txt` (verified by the
+  Historical Fraud Replay 001 rebuild, 2026-12-09). NPI-only matching covered
   9,023 rows; name matching covers the ~75,000 rows that carry no
   NPI. A claim with no provider identity in its payload is simply
   not screened.
@@ -53,20 +54,31 @@ before the packet is recorded anywhere:
   Gate 1 path the guardian consumes the nonce during verification
   before the identity check runs; the packet is still quarantined or
   held and never reaches the ledger.
-- **Fail-open for identity, fail-closed for integrity.** When no list
-  file is configured, screening is OFF and verification behaves
-  exactly as before. A list file that cannot be read, or that loads
-  zero entries, also disables screening with a warning on stderr --
-  it never raises and never blocks a packet.
+- **Fail-closed for identity and for integrity.** Screening is off
+  ONLY by explicit choice (`Watchlist.disabled()`). When no list
+  file is configured, or a configured list file cannot be read, or
+  it loads zero entries, the screening data is UNAVAILABLE and a
+  claim carrying identity that component would have screened is HELD
+  (REVIEW / "screening_unavailable"), never cleared. A component
+  with no configured path is off -- one component can be on while
+  the other is off -- but data that was configured and then went
+  away is a failure, not an off-state. The load itself never raises;
+  the failure is warned on stderr and recorded on the instance.
+  A verified packet is recorded in the ledger, or the verification
+  fails: a verification with no ledger connection and no explicit
+  no-ledger mode is HELD (REVIEW / "ledger_unavailable"), never
+  verified without a trail. (Changed 2026-12-09, Historical Fraud
+  Replay 001: the old rule was fail-open for identity.)
 
 ## Configuration
 
 `SUMERAVERA_WATCHLIST_PATH` (a file path) wins for the NPI list;
 `SUMERAVERA_WATCHLIST_NAMES_PATH` wins for the name index. Otherwise
 `watchlist.txt` / `watchlist-names.txt` in the process working
-directory are used when they exist. No env var and no file means
-screening is off. The two paths resolve independently, so one
-component can be on while the other is off.
+directory are used when they exist. No env var and no file means the
+screening data is unavailable (fail-closed); screening is off only by
+explicit choice (`Watchlist.disabled()`). The two paths resolve
+independently, so one component can be on while the other is off.
 
 ## Refresh (monthly -- OIG updates LEIE monthly)
 

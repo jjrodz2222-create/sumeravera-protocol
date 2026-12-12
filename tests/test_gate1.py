@@ -22,6 +22,7 @@ os.environ["SUMER_ALLOW_LEGACY_SIG"] = "0"
 
 import gate1_ingress
 import local_ledger
+from watchlist import Watchlist
 
 KEY = b"K" * 32
 PAYLOAD = b'{"gate": 1}'
@@ -108,10 +109,46 @@ def test_empty_nonce_is_quarantine():
     conn.close()
 
 
-def test_no_ledger_conn_still_routes():
+def test_no_ledger_conn_holds_never_accepts():
+    # Production guard always on (2026-12-12): no ledger configured
+    # and no explicit allow_no_ledger -> held, never STABLE/200.
     gate = gate1_ingress.Gate1()
     now = _now()
     r = gate.route(PAYLOAD, _sig("g1-g", now), "g1-g", now)
+    assert r["tier"] == "REBALANCING" and r["status_code"] == 202
+    assert r["action"] == "HELD_FOR_REVIEW"
+    assert r["reason"] == "ledger_unavailable"
+    assert r["ledger_seq"] is None and r["ledger_hash"] is None
+
+
+def test_no_config_at_all_holds_identity_claim():
+    # Nothing configured: no ledger, no watchlist -> hold, not accept.
+    gate = gate1_ingress.Gate1()
+    now = _now()
+    payload = b'{"npi":"1234567893","amount":100}'
+    r = gate.route(payload, _sig("g1-nc", now, payload), "g1-nc", now)
+    assert r["status_code"] == 202 and r["action"] == "HELD_FOR_REVIEW"
+
+
+def test_screening_unavailable_holds_identity_claim():
+    # Ledger present, screening data unavailable, identity-bearing
+    # claim -> held for review, never accepted.
+    conn = local_ledger.get_connection(":memory:")
+    local_ledger.initialize_ledger(conn)
+    gate = gate1_ingress.Gate1(ledger_conn=conn, watchlist=Watchlist.unavailable())
+    now = _now()
+    payload = b'{"provider_npi": "1234567893", "amount": 100}'
+    r = gate.route(payload, _sig("g1-su", now, payload), "g1-su", now)
+    assert r["status_code"] == 202 and r["action"] == "HELD_FOR_REVIEW"
+    assert r["ledger_seq"] is None
+    conn.close()
+
+
+def test_allow_no_ledger_explicit_mode_routes():
+    # Explicit named non-production mode behaves as documented.
+    gate = gate1_ingress.Gate1(allow_no_ledger=True)
+    now = _now()
+    r = gate.route(PAYLOAD, _sig("g1-g2", now), "g1-g2", now)
     assert r["tier"] == "STABLE" and r["status_code"] == 200
     assert r["ledger_seq"] is None and r["ledger_hash"] is None
 

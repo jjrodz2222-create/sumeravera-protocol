@@ -66,9 +66,49 @@ def initialize_ledger(conn: sqlite3.Connection) -> None:
                 timestamp REAL NOT NULL,
                 payload TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
-                entry_hash TEXT NOT NULL UNIQUE
+                entry_hash TEXT NOT NULL UNIQUE,
+                payment_id TEXT
             );
             """)
+        # Durable payment identity (2026-12-12): a payment
+        # authorization (event ingress_verified) carries its
+        # permanent payment ID (nonce) in a dedicated column under
+        # a UNIQUE index, so one payment ID can never produce two
+        # committed ledger entries -- not after the 300s nonce
+        # cache prunes, not after a restart, not by a second
+        # append path. Non-payment entries keep payment_id NULL
+        # (SQLite UNIQUE admits any number of NULLs), so gate1 /
+        # audit / benchmark entries are unaffected.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(state_ledger)")]
+        if "payment_id" not in cols:
+          conn.execute(
+              "ALTER TABLE state_ledger ADD COLUMN payment_id TEXT")
+          # Backfill pre-existing payment authorizations from
+          # their payloads so the uniqueness below covers history,
+          # not only new appends.
+          rows = conn.execute(
+              "SELECT sequence_id, payload FROM state_ledger "
+              "WHERE payment_id IS NULL").fetchall()
+          for seq_id, payload_str in rows:
+            try:
+              entry = json.loads(payload_str)
+            except Exception:
+              continue
+            if entry.get("event") == "ingress_verified" and entry.get("nonce"):
+              conn.execute(
+                  "UPDATE state_ledger SET payment_id = ? "
+                  "WHERE sequence_id = ?",
+                  (entry["nonce"], seq_id))
+        # Fail-closed migration: if history already contains two
+        # committed entries for one payment ID, index creation
+        # raises IntegrityError and initialization fails rather
+        # than silently dropping the uniqueness guarantee. An
+        # operator must reconcile the duplicates first.
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS "
+            "idx_state_ledger_payment_id_unique "
+            "ON state_ledger(payment_id) "
+            "WHERE payment_id IS NOT NULL")
       return
     except sqlite3.OperationalError as e:
       if _is_busy(e) and attempt < _APPEND_MAX_ATTEMPTS - 1:
@@ -101,6 +141,12 @@ def append_state_entry(
   (the caller owns the lock and the commit).
   """
   payload_str = json.dumps(payload_dict, sort_keys=True)
+  # Permanent payment ID for payment authorizations only (see
+  # initialize_ledger): explicit payment_id wins; otherwise the
+  # nonce of an ingress_verified entry. Other events: NULL.
+  payment_id = payload_dict.get("payment_id")
+  if payment_id is None and payload_dict.get("event") == "ingress_verified":
+    payment_id = payload_dict.get("nonce")
 
   for attempt in range(_APPEND_MAX_ATTEMPTS):
     now = time.time()
@@ -132,13 +178,27 @@ def append_state_entry(
 
       entry_hash = compute_hash(seq_id, now, payload_str, prev_hash)
 
-      cursor.execute(
-          """
-            INSERT INTO state_ledger (sequence_id, timestamp, payload, prev_hash, entry_hash)
-            VALUES (?, ?, ?, ?, ?);
-            """,
-          (seq_id, now, payload_str, prev_hash, entry_hash),
-      )
+      cols = [r[1] for r in cursor.execute(
+          "PRAGMA table_info(state_ledger)")]
+      if "payment_id" in cols:
+        # A duplicate payment_id raises IntegrityError here: the
+        # ledger itself refuses a second committed entry for one
+        # payment, whatever the caller believed.
+        cursor.execute(
+            """
+              INSERT INTO state_ledger (sequence_id, timestamp, payload, prev_hash, entry_hash, payment_id)
+              VALUES (?, ?, ?, ?, ?, ?);
+              """,
+            (seq_id, now, payload_str, prev_hash, entry_hash, payment_id),
+        )
+      else:
+        cursor.execute(
+            """
+              INSERT INTO state_ledger (sequence_id, timestamp, payload, prev_hash, entry_hash)
+              VALUES (?, ?, ?, ?, ?);
+              """,
+            (seq_id, now, payload_str, prev_hash, entry_hash),
+        )
       conn.commit()
     except Exception:
       conn.rollback()

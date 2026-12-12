@@ -131,7 +131,9 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
     def fn(tid, i):
         nonce = f"cc-n-{tid}-{i}"
         now = _now()
-        return verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now)
+        return verify_ingress_packet(
+            PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
+        )
 
     results = _run_threads(n_threads, n_iters, fn)
     flat = [r for per_thread in results for r in per_thread]
@@ -147,7 +149,10 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
     # (rows lost) and no false replays (rows recorded for failed ops).
     assert rows == n_threads * n_iters
 
-    # A replay of one of those nonces is still rejected. Run it in a fresh
+    # Idempotent retry (2026-12-12): an identical re-presentation of
+    # one of those nonces retrieves the original decision (True, no
+    # new row); the same ID with a different packet is rejected.
+    # Run in a fresh
     # thread: the nonce store is one connection per thread, and the main
     # thread's connection may have been opened in another directory, so a
     # fresh thread opens the nonce DB in this test's directory.
@@ -157,13 +162,21 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
         nonce = "cc-n-0-0"
         now = _now()
         replayed.append(
-            verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now)
+            verify_ingress_packet(
+                PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
+            )
         )
 
     t = threading.Thread(target=_replay)
     t.start()
     t.join()
-    assert replayed == [False]
+    assert replayed == [True]
+    check = sqlite3.connect(os.path.join(tmp, "nonce_cache.db"))
+    try:
+        rows = check.execute("SELECT COUNT(*) FROM seen_nonces").fetchone()[0]
+    finally:
+        check.close()
+    assert rows == n_threads * n_iters
 
 
 def test_concurrent_ledger_appends_all_succeed_chain_valid():

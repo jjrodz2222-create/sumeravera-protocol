@@ -25,6 +25,7 @@ import hmac
 import hashlib
 import math
 import time
+import threading
 from collections import OrderedDict
 
 NONCE_TTL = 65.0
@@ -48,6 +49,8 @@ _ALLOW_LEGACY_SIG = os.getenv("SUMER_ALLOW_LEGACY_SIG", "0") == "1"
 class EdgeTelemetryGuardian:
     def __init__(self) -> None:
         self.nonce_cache: OrderedDict[str, float] = OrderedDict()
+        # Replay check and nonce registration must be one atomic operation.
+        self._nonce_lock = threading.Lock()
 
     def _prune_expired(self, now_mono: float) -> None:
         """Drop nonces older than NONCE_TTL (oldest first)."""
@@ -117,18 +120,19 @@ class EdgeTelemetryGuardian:
             return False
 
         # 2. Only a signature-verified packet reaches the replay check.
-        now_mono = time.monotonic()
-        self._prune_expired(now_mono)
-        if nonce in self.nonce_cache:
-            return False
+        # Guard the complete replay decision: concurrent clients must never
+        # both pass the membership check before either registers the nonce.
+        with self._nonce_lock:
+            now_mono = time.monotonic()
+            self._prune_expired(now_mono)
+            if nonce in self.nonce_cache:
+                return False
 
-        # 3. Record the nonce. Fail-closed at capacity: after pruning, a full
-        # cache holds only unexpired nonces, so never evict a live one --
-        # reject new ingress (backpressure) instead.
-        if len(self.nonce_cache) >= MAX_NONCE_CACHE_SIZE:
-            return False
-        self.nonce_cache[nonce] = now_mono
-        return True
+            # Fail closed at capacity; never evict an unexpired nonce.
+            if len(self.nonce_cache) >= MAX_NONCE_CACHE_SIZE:
+                return False
+            self.nonce_cache[nonce] = now_mono
+            return True
 
 
 if __name__ == "__main__":

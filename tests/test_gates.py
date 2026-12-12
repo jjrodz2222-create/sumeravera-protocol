@@ -277,7 +277,8 @@ def test_review_is_not_verified_and_consumes_no_nonce():
     # The nonce was never consumed: the same packet verifies once
     # screening is off (as if the review had cleared it).
     assert verify_ingress_packet(
-        payload, sig, nonce, now, watchlist=Watchlist.disabled()
+        payload, sig, nonce, now, watchlist=Watchlist.disabled(),
+        allow_no_ledger=True,
     ) is True
 
 
@@ -302,7 +303,7 @@ def test_screen_ingress_packet_verdicts():
     nonce = _nonce("g-clear2")
     payload = _claim({"provider_npi": LEGIT_NPI})
     clear = screen_ingress_packet(payload, _sig(nonce, now, payload), nonce, now,
-                                  watchlist=wl)
+                                  watchlist=wl, allow_no_ledger=True)
     assert (clear.verdict, clear.reason, clear.verified) == ("CLEAR", "verified", True)
     nonce = _nonce("g-excl")
     payload = _claim(DOE_JOHN)
