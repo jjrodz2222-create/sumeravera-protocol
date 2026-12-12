@@ -88,12 +88,21 @@ class ScreeningResult(NamedTuple):
     sumeravera_core when a ledger entry is written for a CLEAR
     packet; they are None for REVIEW, EXCLUDED, and no-ledger-mode
     verdicts.
+
+    Idempotent retry (2026-12-12): ``payment_id`` is the permanent
+    ID of the payment (the nonce), exposed on every core receipt so
+    the same ID can be carried to any external processor.
+    ``retrieved`` is True when this CLEAR is the ORIGINAL decision
+    retrieved by a retry after a lost acknowledgment -- same
+    ledger_seq/ledger_hash, no new entry, no new authorization.
     """
 
     verdict: str
     reason: str
     ledger_seq: Optional[int] = None
     ledger_hash: Optional[str] = None
+    retrieved: bool = False
+    payment_id: Optional[str] = None
 
     @property
     def verified(self) -> bool:

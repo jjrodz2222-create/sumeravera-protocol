@@ -112,7 +112,10 @@ def _get_nonce_conn():
                         CREATE TABLE IF NOT EXISTS seen_nonces (
                             nonce TEXT PRIMARY KEY,
                             timestamp REAL,
-                            state TEXT NOT NULL DEFAULT 'committed'
+                            state TEXT NOT NULL DEFAULT 'committed',
+                            payload_hash TEXT,
+                            ledger_seq INTEGER,
+                            ledger_hash TEXT
                         )
                     """)
                     # Migration for nonce stores created before the
@@ -125,6 +128,21 @@ def _get_nonce_conn():
                             "ALTER TABLE seen_nonces ADD COLUMN "
                             "state TEXT NOT NULL DEFAULT 'committed'"
                         )
+                    # Idempotent-retry binding/receipt columns
+                    # (2026-12-12): payload_hash binds the permanent
+                    # payment ID (nonce) to the exact packet that
+                    # claimed it; ledger_seq/ledger_hash cache the
+                    # original receipt. Pre-existing rows have NULL
+                    # binding (legacy); new claims always bind.
+                    for col, decl in (
+                        ("payload_hash", "TEXT"),
+                        ("ledger_seq", "INTEGER"),
+                        ("ledger_hash", "TEXT"),
+                    ):
+                        if col not in cols:
+                            conn.execute(
+                                f"ALTER TABLE seen_nonces ADD COLUMN {col} {decl}"
+                            )
                     conn.execute("CREATE INDEX IF NOT EXISTS idx_timestamp ON seen_nonces(timestamp)")
                     # Separate audit for rejected duplicate attempts
                     # (2026-12-11): a rejected presentation is recorded
@@ -189,7 +207,7 @@ def register_nonce(nonce: str, timestamp: float) -> bool:
     return False
 
 
-def claim_nonce(nonce: str, timestamp: float) -> bool:
+def claim_nonce(nonce: str, timestamp: float, payload_hash: Optional[str] = None) -> bool:
     """Atomically claim a nonce before the ledger append (2026-12-11).
 
     The INSERT is the claim: exactly one concurrent presentation of a
@@ -211,9 +229,10 @@ def claim_nonce(nonce: str, timestamp: float) -> bool:
         try:
             with _get_nonce_conn() as conn:
                 conn.execute(
-                    "INSERT INTO seen_nonces (nonce, timestamp, state) "
-                    "VALUES (?, ?, 'claimed')",
-                    (nonce, timestamp),
+                    "INSERT INTO seen_nonces "
+                    "(nonce, timestamp, state, payload_hash) "
+                    "VALUES (?, ?, 'claimed', ?)",
+                    (nonce, timestamp, payload_hash),
                 )
             return True
         except sqlite3.IntegrityError:
@@ -249,7 +268,7 @@ def release_nonce_claim(nonce: str):
             return  # claimed row blocks until prune; fail-closed
 
 
-def commit_nonce_claim(nonce: str):
+def commit_nonce_claim(nonce: str, ledger_seq=None, ledger_hash=None):
     """Mark a claimed nonce committed after its ledger entry is
     written (or immediately, in explicit no-ledger mode). Best-effort:
     the packet is already verified and recorded, so a failure here
@@ -261,9 +280,11 @@ def commit_nonce_claim(nonce: str):
         try:
             with _get_nonce_conn() as conn:
                 conn.execute(
-                    "UPDATE seen_nonces SET state = 'committed' "
-                    "WHERE nonce = ? AND state = 'claimed'",
-                    (nonce,),
+                    "UPDATE seen_nonces SET state = 'committed', "
+                    "ledger_seq = COALESCE(?, ledger_seq), "
+                    "ledger_hash = COALESCE(?, ledger_hash) "
+                    "WHERE nonce = ?",
+                    (ledger_seq, ledger_hash, nonce),
                 )
             return
         except sqlite3.OperationalError as e:
@@ -320,6 +341,52 @@ def is_nonce_registered(nonce: str) -> bool:
         ).fetchone()
         return row is not None
 
+def _payload_binding(payload: bytes, nonce: str, timestamp: float,
+                     device_id: Optional[str]) -> str:
+    """Hash binding a permanent payment ID (nonce) to the exact
+    packet that claimed it: device, nonce, timestamp, payload. A
+    retry retrieves the original receipt only when its binding
+    matches; the same ID with a different packet is a replay
+    attack, never a retrieval (2026-12-12)."""
+    h = hashlib.sha256()
+    h.update(f"{device_id or ''}:{nonce}:{int(timestamp)}:".encode("utf-8"))
+    h.update(payload)
+    return h.hexdigest()
+
+
+def _lookup_nonce(nonce: str):
+    """(state, payload_hash, ledger_seq, ledger_hash) for a nonce,
+    or None. Prunes expired rows first (300s retention bounds the
+    retrieval window)."""
+    prune_expired_nonces(time.time())
+    with _get_nonce_conn() as conn:
+        return conn.execute(
+            "SELECT state, payload_hash, ledger_seq, ledger_hash "
+            "FROM seen_nonces WHERE nonce = ?", (nonce,)
+        ).fetchone()
+
+
+def _find_ledger_receipt(ledger_conn, nonce: str):
+    """Original (sequence_id, entry_hash, payload_hash) committed in
+    the ledger for this payment ID, or None. The ledger entry is
+    the durable authorization record; retrieval reads it, never
+    writes a second one."""
+    import json as _json
+
+    rows = ledger_conn.execute(
+        "SELECT sequence_id, entry_hash, payload FROM state_ledger "
+        "ORDER BY sequence_id"
+    ).fetchall()
+    for seq, entry_hash, payload_str in rows:
+        try:
+            entry = _json.loads(payload_str)
+        except Exception:
+            continue
+        if entry.get("nonce") == nonce and entry.get("event") == "ingress_verified":
+            return seq, entry_hash, entry.get("payload_hash")
+    return None
+
+
 # 4. State ledger wiring
 # A verified ingress is recorded in the hash-chained state ledger
 # (local_ledger.py). The ledger connection is opened lazily on first use,
@@ -350,7 +417,7 @@ def get_ledger_connection():
     return conn
 
 
-def _record_verified_ingress(ledger_conn, nonce: str, timestamp: float, device_id: Optional[str]):
+def _record_verified_ingress(ledger_conn, nonce: str, timestamp: float, device_id: Optional[str], payload_hash: Optional[str] = None):
     """Append one verified-ingress entry; returns (sequence_id, entry_hash)."""
     import local_ledger
 
@@ -361,6 +428,7 @@ def _record_verified_ingress(ledger_conn, nonce: str, timestamp: float, device_i
             "nonce": nonce,
             "timestamp": timestamp,
             "device_id": device_id,
+            "payload_hash": payload_hash,
         },
     )
 
@@ -373,9 +441,13 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     (verdict) are thin wrappers over this function, so the two can
     never drift apart.
 
-    Order of checks: time window (65s past / 5s future, matching the
-    edge guardian) -> device/key resolution -> HMAC signature (before
-    the nonce is recorded) -> identity screening (Gates 2 and 3; an
+    Order of checks: device/key resolution -> HMAC signature ->
+    idempotent-retry lookup by permanent payment ID (nonce): bound
+    retry with a committed entry retrieves the original receipt;
+    claimed-without-entry holds REVIEW reconciliation_required;
+    same ID with a different packet is EXCLUDED
+    replay_payload_mismatch -> time window (65s past / 5s future,
+    new packets) -> identity screening (Gates 2 and 3; an
     EXCLUDED or REVIEW packet does NOT consume its nonce) -> ledger
     availability (a verified packet must be recorded; no ledger and
     no explicit no-ledger mode HELDs the packet) -> replay check
@@ -391,10 +463,13 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     re-presented) -> claim commit.
 
     Crash window, named honestly: process death after a successful
-    claim and before append/commit leaves a 'claimed' row blocking
-    that one nonce until the 300s prune. Fail-closed -- no duplicate
-    authorization, no duplicate ledger entry -- at an availability
-    cost for that nonce only.
+    claim and before append leaves a 'claimed' row; a retry then
+    holds REVIEW reconciliation_required until the 300s prune (no
+    fresh authorization clears the uncertainty). Death after the
+    append committed: the retry retrieves the original receipt from
+    the ledger entry. The nonce/payment ID is the idempotency key
+    to carry to any external processor; the ledger alone does not
+    guarantee one transfer.
 
     Verdicts: "CLEAR" (verified=True; nonce consumed, ledger entry
     written and its sequence/hash carried on the result, unless the
@@ -430,60 +505,94 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     identity the claim carries is HELD, never cleared."""
     now = time.time()
 
-    # Time Drift Check: asymmetric skew bounds, matching the edge
-    # guardian. A packet 100s old is rejected here, as it is at Gate 1.
-    if (now - timestamp) > MAX_PAST_SKEW_SECONDS:
-        return ScreeningResult("EXCLUDED", "stale_timestamp")
-    if (timestamp - now) > MAX_FUTURE_SKEW_SECONDS:
-        return ScreeningResult("EXCLUDED", "future_timestamp")
-
     # Key Resolution: an unknown device_id is rejected outright; a node never
     # falls back to the shared secret.
     if device_id is not None and device_id not in DEVICE_KEYRING:
-        return ScreeningResult("EXCLUDED", "unknown_device")
+        return ScreeningResult("EXCLUDED", "unknown_device", payment_id=nonce)
     secret = DEVICE_KEYRING.get(device_id, SHARED_SECRET) if device_id else SHARED_SECRET
 
-    # HMAC-SHA256 Constant-Time Verification.
-    # The signature is verified BEFORE the nonce is recorded: a packet with a
-    # bad signature must never consume a nonce or leave a mark in the store.
+    # HMAC-SHA256 Constant-Time Verification, before anything is
+    # recorded or retrieved: an unauthenticated packet never
+    # consumes a nonce and never retrieves a receipt.
     message = f"{nonce}:{int(timestamp)}:".encode("utf-8") + payload
     expected_sig = hmac.new(secret, message, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected_sig, signature):
-        return ScreeningResult("EXCLUDED", "bad_signature")
+        return ScreeningResult("EXCLUDED", "bad_signature", payment_id=nonce)
+
+    # Idempotent retry (2026-12-12): the nonce is the permanent
+    # payment ID. A retry retrieves the ORIGINAL decision; it never
+    # makes a second one. Same ID + same packet binding + committed
+    # ledger entry -> original receipt (CLEAR, retrieved=True, same
+    # ledger_seq/ledger_hash, NO new entry, NO new authorization;
+    # the retrieval is audited separately as idempotent_retrieval).
+    # Same ID + different packet -> replay attack, EXCLUDED, no
+    # receipt. Same ID + claimed but no committed entry (crash
+    # window / commit outcome unknown) -> HOLD REVIEW
+    # reconciliation_required: never a fresh authorization to clear
+    # the uncertainty, never EXCLUDED-as-fraud. Retrieval is bounded
+    # by the 300s nonce retention (prune in _lookup_nonce).
+    binding = _payload_binding(payload, nonce, timestamp, device_id)
+    existing = _lookup_nonce(nonce)
+    if existing is not None:
+        state, stored_binding, stored_seq, stored_hash = existing
+        if stored_binding is not None and stored_binding != binding:
+            record_rejected_attempt(nonce, "replay_payload_mismatch")
+            return ScreeningResult("EXCLUDED", "replay_payload_mismatch",
+                                   payment_id=nonce)
+        receipt = None
+        if ledger_conn is not None:
+            receipt = _find_ledger_receipt(ledger_conn, nonce)
+            if receipt is not None and receipt[2] is not None \
+                    and receipt[2] != binding:
+                record_rejected_attempt(nonce, "replay_payload_mismatch")
+                return ScreeningResult("EXCLUDED", "replay_payload_mismatch",
+                                       payment_id=nonce)
+        if receipt is not None:
+            seq, entry_hash, _ = receipt
+            # Heal a claimed row whose append committed before a
+            # crash; the entry already stands, nothing is rewritten.
+            commit_nonce_claim(nonce, seq, entry_hash)
+            record_rejected_attempt(nonce, "idempotent_retrieval")
+            return ScreeningResult("CLEAR", "idempotent_retrieval",
+                                   ledger_seq=seq, ledger_hash=entry_hash,
+                                   retrieved=True, payment_id=nonce)
+        if state == "committed" and ledger_conn is None and allow_no_ledger:
+            record_rejected_attempt(nonce, "idempotent_retrieval")
+            return ScreeningResult("CLEAR", "idempotent_retrieval",
+                                   ledger_seq=stored_seq,
+                                   ledger_hash=stored_hash,
+                                   retrieved=True, payment_id=nonce)
+        if ledger_conn is None and not allow_no_ledger:
+            return ScreeningResult("REVIEW", "ledger_unavailable",
+                                   payment_id=nonce)
+        record_rejected_attempt(nonce, "reconciliation_hold")
+        return ScreeningResult("REVIEW", "reconciliation_required",
+                               payment_id=nonce)
+
+    # Time Drift Check (new packets only; a bound retry above
+    # retrieves its original decision even past the 65s window,
+    # within nonce retention): asymmetric skew bounds, matching
+    # the edge guardian.
+    if (now - timestamp) > MAX_PAST_SKEW_SECONDS:
+        return ScreeningResult("EXCLUDED", "stale_timestamp", payment_id=nonce)
+    if (timestamp - now) > MAX_FUTURE_SKEW_SECONDS:
+        return ScreeningResult("EXCLUDED", "future_timestamp", payment_id=nonce)
 
     # Identity screening (Gates 2 and 3): an excluded provider, or a
     # near-match held for review. Runs after integrity, before the
     # nonce is recorded, so a rejected or held packet keeps its nonce
-    # (like a bad signature) and can be re-presented if the provider
-    # leaves the list or the review clears it. When screening is off
-    # by explicit choice this step is a no-op and verification is
-    # unchanged; when the screening data is unavailable the claim is
-    # HELD, never cleared (fail-closed).
+    # and can be re-presented. Screening unavailable -> HELD.
     wl = watchlist if watchlist is not None else get_default_watchlist()
     identity = screen_identity(payload, wl)
     if identity.verdict != "CLEAR":
-        return identity
+        return identity._replace(payment_id=nonce)
 
-    # Ledger availability: a verified packet must be recorded in the
-    # hash-chained ledger. When no ledger connection is given and the
-    # caller has not explicitly chosen no-ledger mode, the packet is
-    # HELD (REVIEW), never verified without a trail. This runs after
-    # identity screening (an excluded or held packet needs no ledger
-    # entry) and before the nonce is consumed, so a held packet can
-    # be re-presented once a ledger is available. No hold record is
-    # created: main has no hold-record store, and the REVIEW verdict
-    # is itself the hold (verified=False, no ledger entry, nonce
-    # unconsumed), as for an identity REVIEW.
+    # Ledger availability: a verified packet must be recorded.
+    # No ledger and no explicit no-ledger mode -> HELD, nonce
+    # unconsumed, re-presentable once a ledger exists.
     if ledger_conn is None and not allow_no_ledger:
-        return ScreeningResult("REVIEW", "ledger_unavailable")
-
-    # Replay check (read-only): a nonce already in the store --
-    # claimed or committed -- is a replay. It gets no ledger entry;
-    # the rejected attempt is recorded in the separate
-    # rejected-attempts audit, never in the verification ledger.
-    if is_nonce_registered(nonce):
-        record_rejected_attempt(nonce, "replay")
-        return ScreeningResult("EXCLUDED", "replay")
+        return ScreeningResult("REVIEW", "ledger_unavailable",
+                               payment_id=nonce)
 
     # Atomic nonce claim: exactly one concurrent presentation of this
     # nonce wins the claim INSERT; every other presentation is a
@@ -491,9 +600,14 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     # the ledger can never hold two entries for one authorization
     # (2026-12-11; the previous append-then-register order let the
     # race loser append an entry for a packet it then rejected).
-    if not claim_nonce(nonce, timestamp):
-        record_rejected_attempt(nonce, "duplicate_nonce")
-        return ScreeningResult("EXCLUDED", "replay")
+    if not claim_nonce(nonce, timestamp, binding):
+        # Lost the claim race: the winner is in flight or just
+        # committed. Hold for reconciliation / retrieval on retry;
+        # never a second authorization, never EXCLUDED-as-fraud for
+        # an identical packet.
+        record_rejected_attempt(nonce, "reconciliation_hold")
+        return ScreeningResult("REVIEW", "reconciliation_required",
+                               payment_id=nonce)
 
     # Ledger: the claim holder -- and only the claim holder -- appends
     # the verified entry. If the append fails, the claim is released
@@ -504,7 +618,7 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     if ledger_conn is not None:
         try:
             ledger_seq, ledger_hash = _record_verified_ingress(
-                ledger_conn, nonce, timestamp, device_id
+                ledger_conn, nonce, timestamp, device_id, binding
             )
         except Exception as e:
             release_nonce_claim(nonce)
@@ -512,10 +626,11 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
 
     # Commit the claim: one accepted authorization, one committed
     # ledger entry. Best-effort -- see commit_nonce_claim.
-    commit_nonce_claim(nonce)
+    commit_nonce_claim(nonce, ledger_seq, ledger_hash)
 
     return ScreeningResult("CLEAR", "verified",
-                           ledger_seq=ledger_seq, ledger_hash=ledger_hash)
+                           ledger_seq=ledger_seq, ledger_hash=ledger_hash,
+                           payment_id=nonce)
 
 
 def verify_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp: float, device_id: Optional[str] = None, ledger_conn=None, watchlist=None, allow_no_ledger: bool = False) -> bool:
@@ -588,7 +703,7 @@ async def verify_endpoint(
         # name with a mismatched ZIP, or screening data unavailable):
         # not verified, no ledger entry, nonce not consumed. The
         # caller may re-present after review.
-        raise HTTPException(status_code=202, detail="held for secondary review")
+        raise HTTPException(status_code=202, detail=f"held for secondary review: {result.reason}")
     if result.verdict == "EXCLUDED":
         raise HTTPException(status_code=401, detail="Zero-trust invariant verification failed")
 
@@ -596,6 +711,8 @@ async def verify_endpoint(
         "status": "Committed",
         "verified": True,
         "nonce": x_nonce,
+        "payment_id": result.payment_id or x_nonce,
+        "retrieved": result.retrieved,
         "ledger_seq": result.ledger_seq,
         "ledger_hash": result.ledger_hash,
     }

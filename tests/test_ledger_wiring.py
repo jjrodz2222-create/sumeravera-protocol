@@ -105,9 +105,11 @@ def test_replay_appends_nothing():
     assert verify_ingress_packet(
         PAYLOAD, _sig(nonce, now), nonce, now, ledger_conn=conn
     ) is True
+    # Idempotent retry (2026-12-12): identical re-presentation
+    # retrieves the original decision (True) and appends nothing.
     assert verify_ingress_packet(
         PAYLOAD, _sig(nonce, now), nonce, now, ledger_conn=conn
-    ) is False
+    ) is True
     assert _row_count(conn) == 1
     conn.close()
 

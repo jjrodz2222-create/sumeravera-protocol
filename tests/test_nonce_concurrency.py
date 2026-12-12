@@ -163,27 +163,37 @@ def test_concurrent_same_nonce_exactly_one_authorization_one_entry():
     assert not errors, errors
     assert all(r is not None for r in results)
 
-    clears = [r for r in results if r.verdict == "CLEAR"]
-    excluded = [r for r in results if r.verdict == "EXCLUDED"]
-    # Exactly one accepted authorization...
-    assert len(clears) == 1, results
-    assert clears[0].verified is True
-    assert clears[0].ledger_seq is not None and clears[0].ledger_hash
-    # ...every other presentation rejected as a replay, not verified...
-    assert len(excluded) == n_threads - 1, results
-    assert all(r.reason == "replay" and r.verified is False for r in excluded)
-    assert all(r.ledger_seq is None for r in excluded)
+    # Contract change 2026-12-12 (idempotent retry): exactly one
+    # ORIGINAL authorization; concurrent identical presentations
+    # either hold REVIEW reconciliation_required (winner in flight)
+    # or retrieve the original receipt (retrieved=True, same seq).
+    originals = [r for r in results if r.verdict == "CLEAR" and not r.retrieved]
+    assert len(originals) == 1, results
+    assert originals[0].verified is True
+    assert originals[0].ledger_seq is not None and originals[0].ledger_hash
+    others = [r for r in results if r is not originals[0]]
+    assert len(others) == n_threads - 1, results
+    for r in others:
+        assert (r.verdict == "REVIEW" and r.reason == "reconciliation_required"
+                and r.verified is False and r.ledger_seq is None) or \
+               (r.verdict == "CLEAR" and r.retrieved
+                and r.reason == "idempotent_retrieval"
+                and r.ledger_seq == originals[0].ledger_seq
+                and r.ledger_hash == originals[0].ledger_hash), r
     # ...exactly one committed verification ledger entry for the nonce...
     assert _ledger_entries_for_nonce(ledger_path, nonce) == 1
     # ...and every rejected duplicate recorded in the separate audit.
     assert _rejected_count(tmp, nonce) == n_threads - 1
     assert _nonce_state(tmp, nonce) == "committed"
 
-    # Sequential replay after success: still rejected, still one entry,
-    # rejected audit increments.
-    replay = _present(nonce, _now(), ledger_path)
-    assert replay.verdict == "EXCLUDED" and replay.reason == "replay"
-    assert replay.verified is False
+    # Sequential identical retry after success (lost ack): retrieves
+    # the ORIGINAL receipt, still one entry, audit increments.
+    replay = _present(nonce, ts, ledger_path)
+    assert replay.verdict == "CLEAR" and replay.retrieved is True
+    assert replay.reason == "idempotent_retrieval"
+    assert replay.ledger_seq == originals[0].ledger_seq
+    assert replay.ledger_hash == originals[0].ledger_hash
+    assert replay.payment_id == nonce
     assert _ledger_entries_for_nonce(ledger_path, nonce) == 1
     assert _rejected_count(tmp, nonce) == n_threads
 
@@ -248,9 +258,11 @@ def test_seen_nonces_state_migration_for_old_store():
     old.commit()
     old.close()
 
-    # The pre-existing row reads as committed: its nonce is a replay.
+    # Legacy row: committed but no binding and no ledger entry to
+    # retrieve from -> HOLD reconciliation, never fresh CLEAR
+    # (contract change 2026-12-12).
     replay = _present("nc-old-row", _now(), ledger_path)
-    assert replay.verdict == "EXCLUDED" and replay.reason == "replay"
+    assert replay.verdict == "REVIEW" and replay.reason == "reconciliation_required"
     assert _nonce_state(tmp, "nc-old-row") == "committed"
     assert _ledger_entries_for_nonce(ledger_path, "nc-old-row") == 0
 

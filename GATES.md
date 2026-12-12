@@ -145,3 +145,33 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     the identity check runs, so a held or quarantined packet's nonce
     IS consumed there (unlike POST /verify). The packet still never
     reaches the ledger either way.
+
+## Idempotent retry — one permanent ID per payment (2026-12-12)
+
+A retry retrieves the original decision; it never makes a second
+one. The nonce is the permanent payment ID (`payment_id` on every
+core receipt, including POST /verify). The claim binds the ID to
+the exact packet (SHA-256 over device, nonce, timestamp, payload,
+stored on the nonce row and in the ledger entry). The ledger entry
+is the durable authorization record; the receipt
+(`ledger_seq`/`ledger_hash`) is read back from it.
+
+- Same ID, same packet, committed entry exists (lost ack): CLEAR
+  `idempotent_retrieval`, `retrieved=True`, original
+  seq/hash, NO new ledger entry, NO new authorization. The
+  retrieval is audited in `rejected_attempts` as
+  `idempotent_retrieval` so it never reads as a second
+  authorization. Retrieval is bounded by the 300s nonce retention.
+- Same ID, claimed but no committed entry (crash window, commit
+  outcome unknown): REVIEW `reconciliation_required`, held until
+  reconciliation or the 300s prune. Never a fresh authorization to
+  clear the uncertainty; never EXCLUDED-as-fraud.
+- Same ID, different packet: EXCLUDED `replay_payload_mismatch`,
+  no receipt, audited. A captured ID cannot retrieve another
+  payment's decision.
+- Processor carry-through: if a separate processor actually moves
+  the money, the same payment ID must be carried to it as its
+  idempotency key. A ledger recording one authorization does not,
+  by itself, guarantee only one transfer; the guarantee holds
+  only when every downstream instruction is deduplicated on the
+  same permanent ID.

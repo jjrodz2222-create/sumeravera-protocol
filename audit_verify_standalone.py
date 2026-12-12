@@ -128,9 +128,9 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
         is True,
     )
     _check(
-        "Core rejects a replay of the same packet",
+        "Core retry retrieves original decision, no second entry",
         _verify(payload, _sign(secret, n1, now, payload), n1, now)
-        is False,
+        is True,
     )
     n2 = f"audit-core-stale-{int(now)}"
     old_ts = now - 301

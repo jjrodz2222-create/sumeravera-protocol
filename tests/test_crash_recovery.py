@@ -30,11 +30,14 @@ Scenarios:
 
 Every scenario asserts: authorization count, committed ledger entries
 for the nonce, rejected_attempts rows, nonce state, and ledger chain
-validity. Known limitation, named honestly: in scenarios 2/3/5b the
-authorization stands in the ledger but the caller who lost the ack
-cannot re-obtain a CLEAR by re-presenting; recovery is reading the
-committed entry by nonce. That is the exactly-once trade: no
-duplicate authorization, at an availability cost for that nonce.
+validity.
+
+Idempotent retry (2026-12-12, DOT requirement): a retry retrieves
+the original decision, never makes a second one. Scenarios 2/3/5b
+now assert receipt retrieval (same seq/hash, retrieved=True, one
+entry); scenario 1/5a (claimed, no entry) assert REVIEW
+reconciliation_required hold. Same ID with a different packet is
+EXCLUDED replay_payload_mismatch with no receipt.
 """
 import hashlib
 import hmac
@@ -108,14 +111,14 @@ def _in_thread(fn):
     return value
 
 
-def _present(nonce, ledger_path, ts=None):
+def _present(nonce, ledger_path, ts=None, payload=PAYLOAD):
     ts = time.time() if ts is None else ts
 
     def go():
         conn = local_ledger.get_connection(ledger_path)
         try:
             return screen_ingress_packet(
-                PAYLOAD, _sig(nonce, ts), nonce, ts,
+                payload, _sig(nonce, ts, payload), nonce, ts,
                 ledger_conn=conn, watchlist=DISABLED,
             )
         finally:
@@ -166,8 +169,8 @@ def test_1_crash_after_claim_before_append_fail_closed_until_prune():
 
     # Re-presentation must NOT authorize: zero authorizations, zero
     # ledger entries, rejection recorded separately.
-    again = _present(nonce, ledger_path)
-    assert again.verdict == "EXCLUDED" and again.reason == "replay"
+    again = _present(nonce, ledger_path, ts=ts)
+    assert again.verdict == "REVIEW" and again.reason == "reconciliation_required"
     assert again.verified is False and again.ledger_seq is None
     _assert_counts(tmp, ledger_path, nonce, entries=0, rejected=1, state="claimed")
 
@@ -182,13 +185,16 @@ def test_1_crash_after_claim_before_append_fail_closed_until_prune():
     check.close()
 
     # After prune the packet succeeds exactly once...
-    retry = _present(nonce, ledger_path)
+    retry_ts = time.time()
+    retry = _present(nonce, ledger_path, ts=retry_ts)
     assert retry.verdict == "CLEAR" and retry.verified is True
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
 
-    # ...and only once.
-    replay = _present(nonce, ledger_path)
-    assert replay.verdict == "EXCLUDED" and replay.verified is False
+    # ...and a retry retrieves that one decision, no second entry.
+    replay = _present(nonce, ledger_path, ts=retry_ts)
+    assert replay.verdict == "CLEAR" and replay.retrieved is True
+    assert replay.ledger_seq == retry.ledger_seq
+    assert replay.ledger_hash == retry.ledger_hash
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=2, state="committed")
 
 
@@ -198,11 +204,13 @@ def test_2_crash_after_append_before_commit_lost_ack_exactly_once():
     nonce = "nc-crash-after-append"
     ts = time.time()
 
+    binding = core._payload_binding(PAYLOAD, nonce, ts, None)
+
     def claim_and_append_then_die():
-        assert core.claim_nonce(nonce, ts) is True
+        assert core.claim_nonce(nonce, ts, binding) is True
         conn = local_ledger.get_connection(ledger_path)
         try:
-            core._record_verified_ingress(conn, nonce, ts, None)
+            core._record_verified_ingress(conn, nonce, ts, None, binding)
         finally:
             conn.close()
         # Crash: no commit_nonce_claim, caller never acked.
@@ -210,12 +218,13 @@ def test_2_crash_after_append_before_commit_lost_ack_exactly_once():
     _in_thread(claim_and_append_then_die)
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=0, state="claimed")
 
-    # Lost-ack re-presentation: no second authorization, no second
-    # committed entry; the one entry stands; rejection audited.
-    again = _present(nonce, ledger_path)
-    assert again.verdict == "EXCLUDED" and again.reason == "replay"
-    assert again.verified is False and again.ledger_seq is None
-    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="claimed")
+    # Lost-ack retry retrieves the original receipt: same entry,
+    # no second authorization/entry; retrieval audited; state healed.
+    again = _present(nonce, ledger_path, ts=ts)
+    assert again.verdict == "CLEAR" and again.retrieved is True
+    assert again.reason == "idempotent_retrieval" and again.payment_id == nonce
+    assert again.ledger_seq is not None and again.ledger_hash
+    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
 
 
 def test_3_crash_after_commit_ack_lost_exactly_once():
@@ -223,14 +232,16 @@ def test_3_crash_after_commit_ack_lost_exactly_once():
     ledger_path = _init_ledger(tmp)
     nonce = "nc-crash-after-commit"
 
-    first = _present(nonce, ledger_path)
+    ts = time.time()
+    first = _present(nonce, ledger_path, ts=ts)
     assert first.verdict == "CLEAR" and first.verified is True
     # Ack lost: caller does not know it succeeded and re-presents.
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=0, state="committed")
 
-    again = _present(nonce, ledger_path)
-    assert again.verdict == "EXCLUDED" and again.reason == "replay"
-    assert again.verified is False and again.ledger_seq is None
+    again = _present(nonce, ledger_path, ts=ts)
+    assert again.verdict == "CLEAR" and again.retrieved is True
+    assert again.ledger_seq == first.ledger_seq
+    assert again.ledger_hash == first.ledger_hash
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
 
 
@@ -273,12 +284,14 @@ def test_4_append_failure_mid_transaction_no_partial_entry():
     conn.commit()
     conn.close()
 
-    retry = _present(nonce, ledger_path)
+    retry_ts = time.time()
+    retry = _present(nonce, ledger_path, ts=retry_ts)
     assert retry.verdict == "CLEAR" and retry.verified is True
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=0, state="committed")
 
-    replay = _present(nonce, ledger_path)
-    assert replay.verdict == "EXCLUDED" and replay.verified is False
+    replay = _present(nonce, ledger_path, ts=retry_ts)
+    assert replay.verdict == "CLEAR" and replay.retrieved is True
+    assert replay.ledger_seq == retry.ledger_seq
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
 
 
@@ -291,20 +304,21 @@ os.environ["SUMER_ALLOW_LEGACY_SIG"] = "0"
 import local_ledger
 import sumeravera_core as core
 mode, nonce, ledger_path = sys.argv[3], sys.argv[4], sys.argv[5]
-ts = time.time()
-assert core.claim_nonce(nonce, ts) is True
+ts = float(sys.argv[6])
+binding = core._payload_binding(b'{"action": "state_update"}', nonce, ts, None)
+assert core.claim_nonce(nonce, ts, binding) is True
 if mode == "claim_append":
     conn = local_ledger.get_connection(ledger_path)
-    core._record_verified_ingress(conn, nonce, ts, None)
+    core._record_verified_ingress(conn, nonce, ts, None, binding)
     conn.close()
 # Hard death: no cleanup, no commit_nonce_claim, no ack.
 os._exit(0)
 """
 
 
-def _run_child(tmp, mode, nonce, ledger_path):
+def _run_child(tmp, mode, nonce, ledger_path, ts):
     proc = subprocess.run(
-        [sys.executable, "-c", _CHILD, ROOT, tmp, mode, nonce, ledger_path],
+        [sys.executable, "-c", _CHILD, ROOT, tmp, mode, nonce, ledger_path, repr(ts)],
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
@@ -315,12 +329,14 @@ def test_5a_restart_after_child_dies_post_claim():
     ledger_path = _init_ledger(tmp)
     nonce = "nc-restart-after-claim"
 
-    _run_child(tmp, "claim_only", nonce, ledger_path)
+    ts = time.time()
+    _run_child(tmp, "claim_only", nonce, ledger_path, ts)
     # On-disk state alone, read by the restarted process.
     _assert_counts(tmp, ledger_path, nonce, entries=0, rejected=0, state="claimed")
 
-    again = _present(nonce, ledger_path)
-    assert again.verdict == "EXCLUDED" and again.verified is False
+    again = _present(nonce, ledger_path, ts=ts)
+    assert again.verdict == "REVIEW" and again.reason == "reconciliation_required"
+    assert again.verified is False
     _assert_counts(tmp, ledger_path, nonce, entries=0, rejected=1, state="claimed")
 
 
@@ -329,13 +345,74 @@ def test_5b_restart_after_child_dies_post_append():
     ledger_path = _init_ledger(tmp)
     nonce = "nc-restart-after-append"
 
-    _run_child(tmp, "claim_append", nonce, ledger_path)
+    ts = time.time()
+    _run_child(tmp, "claim_append", nonce, ledger_path, ts)
     _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=0, state="claimed")
 
-    again = _present(nonce, ledger_path)
-    assert again.verdict == "EXCLUDED" and again.verified is False
-    assert again.ledger_seq is None
-    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="claimed")
+    again = _present(nonce, ledger_path, ts=ts)
+    assert again.verdict == "CLEAR" and again.retrieved is True
+    assert again.ledger_seq is not None and again.ledger_hash
+    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
+
+
+def test_6_same_id_different_packet_rejected_no_receipt():
+    tmp = _fresh_tmp("svp_idem_mismatch_")
+    ledger_path = _init_ledger(tmp)
+    nonce = "nc-idem-mismatch"
+    ts = time.time()
+    first = _present(nonce, ledger_path, ts=ts)
+    assert first.verdict == "CLEAR" and not first.retrieved
+    # Same permanent ID, different payload (validly signed): replay
+    # attack, must NOT retrieve the receipt.
+    other = b'{"action": "different_payment"}'
+    attack = _present(nonce, ledger_path, ts=ts, payload=other)
+    assert attack.verdict == "EXCLUDED"
+    assert attack.reason == "replay_payload_mismatch"
+    assert attack.verified is False and attack.ledger_seq is None
+    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
+    # Genuine retry still retrieves.
+    retry = _present(nonce, ledger_path, ts=ts)
+    assert retry.verdict == "CLEAR" and retry.retrieved is True
+    assert retry.ledger_seq == first.ledger_seq
+    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=2, state="committed")
+
+
+def test_7_concurrent_retries_all_retrieve_same_receipt():
+    tmp = _fresh_tmp("svp_idem_concurrent_")
+    ledger_path = _init_ledger(tmp)
+    nonce = "nc-idem-concurrent-retry"
+    ts = time.time()
+    first = _present(nonce, ledger_path, ts=ts)
+    assert first.verdict == "CLEAR" and not first.retrieved
+    results, errors = [], []
+    barrier = threading.Barrier(8, timeout=30)
+
+    def worker():
+        conn = local_ledger.get_connection(ledger_path)
+        try:
+            barrier.wait(timeout=30)
+            results.append(screen_ingress_packet(
+                PAYLOAD, _sig(nonce, ts), nonce, ts,
+                ledger_conn=conn, watchlist=DISABLED))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            conn.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert len(results) == 8
+    for r in results:
+        assert r.verdict == "CLEAR" and r.retrieved is True
+        assert r.ledger_seq == first.ledger_seq
+        assert r.ledger_hash == first.ledger_hash
+        assert r.payment_id == nonce
+    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=8, state="committed")
+
 
 
 TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
