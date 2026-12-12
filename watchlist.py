@@ -25,12 +25,20 @@ Design rules, settled 2026-11-20 and extended 2026-11-21:
   * Identity screening NEVER weakens an integrity check. It runs after
     signature verification, and a packet rejected here is rejected
     outright -- it is never recorded in the ledger.
-  * Identity screening NEVER blocks legitimate traffic when no list is
-    configured. When no list file is present, screening is OFF and
-    verification behaves exactly as before (fail-open for identity,
-    fail-closed for integrity). A list file that cannot be read, or
-    that loads zero entries, also disables screening with a warning on
-    stderr -- it never raises and never blocks a packet.
+  * Identity screening NEVER clears a claim it could not check.
+    Screening is off ONLY by explicit choice
+    (``Watchlist.disabled()``): when no list file is configured, or
+    a configured list file cannot be read, or it loads zero entries,
+    the screening data is UNAVAILABLE and a claim carrying identity
+    that component would have screened is HELD (REVIEW /
+    "screening_unavailable"), never cleared. A component with no
+    configured path is off -- one component can be on while the
+    other is off -- but data that was configured and then went away
+    is a failure, not an off-state. The load itself never raises;
+    the failure is recorded on the instance and warned on stderr.
+    (Fail-closed, 2026-12-09, Historical Fraud Replay 001: the old
+    rule was fail-open for identity -- a missing / unreadable /
+    empty list silently disabled screening. That rule is gone.)
   * Exact matching is deterministic. Names are normalized (upper
     case, periods/commas stripped, whitespace collapsed); DOBs are
     8 digits YYYYMMDD; ZIPs are the first 5 digits; business names
@@ -61,9 +69,12 @@ Configuration: SUMERAVERA_WATCHLIST_PATH (a file path) wins for the
 NPI list; SUMERAVERA_WATCHLIST_NAMES_PATH wins for the name index.
 Otherwise ``watchlist.txt`` / ``watchlist-names.txt`` in the process
 working directory are used when they exist. No env var and no file
-means screening is off. A refreshed list takes effect without a
-process restart: get_default_watchlist() re-stats the list files on
-every call and reloads when one changes (see "mtime reload" below).
+means the screening data is unavailable (fail-closed -- claims
+carrying identity are HELD); screening is off only by explicit
+choice (``Watchlist.disabled()``). A refreshed list takes effect
+without a process restart: get_default_watchlist() re-stats the list
+files on every call and reloads when one changes (see "mtime reload"
+below).
 """
 
 import json
@@ -332,18 +343,28 @@ def _stat_signature(path: Optional[str]):
 
 class Watchlist:
     """An immutable set of excluded providers (NPIs and name keys), or
-    a disabled (empty) one.
+    a disabled (empty) one, or an unavailable one.
 
-    ``Watchlist(path, names_path)`` loads both files; a missing /
-    unreadable / empty file leaves that component disabled (screening
-    off for that component) and prints a warning instead of raising.
-    ``Watchlist.disabled()`` is explicitly off. Instances are
-    immutable after construction, so a reloaded list is published by
-    swapping the reference (see get_default_watchlist), never by
-    mutating a live instance.
+    ``Watchlist(path, names_path)`` loads both files. A file that
+    cannot be read, or that loads zero entries, leaves that component
+    UNAVAILABLE (not merely off): the component cannot screen the
+    identity it covers, so a claim carrying that identity is HELD
+    (REVIEW / "screening_unavailable"), never cleared. A missing
+    file, an empty file, and a list that disappears mid-run are all
+    the same failure: the data the operator configured is gone.
+    ``Watchlist.disabled()`` is explicitly off -- the operator chose
+    no screening, and that choice is recorded on the instance
+    (``explicitly_disabled``). ``Watchlist.unavailable()`` is the
+    state the default loader returns when no list was configured at
+    all: no silent default off, the data is unavailable and claims
+    carrying identity are HELD. Instances are immutable after
+    construction, so a reloaded list is published by swapping the
+    reference (see get_default_watchlist), never by mutating a live
+    instance.
     """
 
-    def __init__(self, path: Optional[str] = None, names_path: Optional[str] = None) -> None:
+    def __init__(self, path: Optional[str] = None, names_path: Optional[str] = None,
+                 explicitly_disabled: bool = False) -> None:
         self.path = path
         self.names_path = names_path
         self.excluded_npis: frozenset = frozenset()
@@ -356,6 +377,18 @@ class Watchlist:
             "npi": _stat_signature(path),
             "names": _stat_signature(names_path),
         }
+        # Fail-closed state (2026-12-09, Historical Fraud Replay 001):
+        # a component whose configured file could not be read, or that
+        # loaded zero entries, is UNAVAILABLE -- not off. See
+        # screening_unavailable and screen_exact.
+        self.npi_unavailable = False
+        self.names_unavailable = False
+        # True only when the operator explicitly chose no screening
+        # (Watchlist.disabled()). A plain Watchlist() with no paths is
+        # the same explicit construction in code; the silent default
+        # (no env var, no file) is NOT this -- _load_default returns
+        # Watchlist.unavailable() for that.
+        self.explicitly_disabled = explicitly_disabled
         if path is not None:
             self._load(path)
         if names_path is not None:
@@ -366,22 +399,36 @@ class Watchlist:
         """True when either component (NPI list or name index) is on."""
         return self.enabled or self.names_enabled
 
+    @property
+    def screening_unavailable(self) -> bool:
+        """True when a configured component's data is unavailable: a
+        list file that could not be read, or that loaded zero entries.
+        A claim carrying identity that component would have screened
+        cannot be cleared -- see screen_exact. False for an explicitly
+        disabled watchlist and for one whose components were never
+        configured."""
+        return self.npi_unavailable or self.names_unavailable
+
     def _load(self, path: str) -> None:
         try:
             npis = load_npi_set(path)
         except OSError as e:
             print(
                 f"[watchlist] WARNING: could not read {path} ({e}); "
-                "identity screening OFF.",
+                "identity screening UNAVAILABLE -- claims carrying an "
+                "NPI will be HELD (fail-closed).",
                 file=sys.stderr,
             )
+            self.npi_unavailable = True
             return
         if not npis:
             print(
                 f"[watchlist] WARNING: {path} loaded no NPIs; "
-                "identity screening OFF.",
+                "identity screening UNAVAILABLE -- claims carrying an "
+                "NPI will be HELD (fail-closed).",
                 file=sys.stderr,
             )
+            self.npi_unavailable = True
             return
         self.excluded_npis = frozenset(npis)
         self.enabled = True
@@ -393,16 +440,20 @@ class Watchlist:
         except OSError as e:
             print(
                 f"[watchlist] WARNING: could not read {names_path} ({e}); "
-                "name screening OFF.",
+                "name screening UNAVAILABLE -- claims carrying a name "
+                "will be HELD (fail-closed).",
                 file=sys.stderr,
             )
+            self.names_unavailable = True
             return
         if not index["person_keys"] and not index["bus_keys"]:
             print(
                 f"[watchlist] WARNING: {names_path} loaded no name keys; "
-                "name screening OFF.",
+                "name screening UNAVAILABLE -- claims carrying a name "
+                "will be HELD (fail-closed).",
                 file=sys.stderr,
             )
+            self.names_unavailable = True
             return
         self._name_index = index
         self.names_enabled = True
@@ -426,20 +477,38 @@ class Watchlist:
         matched), "REVIEW" (only the ZIP check: the 3-field person key
         matched but the claim's ZIP differs from every LEIE ZIP for
         that key -- same name and birth date, different address, so it
-        is held for secondary review instead of excluded), "CLEAR"
-        (no exact key matched, or no identity was supplied at all).
+        is held for secondary review instead of excluded -- or the
+        screening data is unavailable for a component the claim
+        carries, reason "screening_unavailable"), "CLEAR" (no exact
+        key matched, or no identity was supplied at all).
 
         Exact keys, in order: NPI; (LASTNAME, FIRSTNAME, DOB) with
         the ZIP rule above; (BUSNAME, STATE). An EXCLUDED from any key
-        wins over a REVIEW from another key.
+        wins over a REVIEW from another key -- including over the
+        unavailability REVIEW: a match on a working component still
+        excludes even when another component's data is gone. The
+        unavailability REVIEW fires only when nothing excludes and
+        nothing else reviews, and only for identity the claim
+        actually carries: a component that was never configured stays
+        off, and a claim with no identity fields is CLEAR.
+
+        Fail-closed (2026-12-09, Historical Fraud Replay 001): a
+        claim the screening data cannot check is HELD, never cleared.
         """
         if not isinstance(identity, dict):
             return ("CLEAR", "no_identity")
         review_reason = None
+        # A component whose data is unavailable leaves the identity
+        # it would have screened unverifiable. Record the uncertainty
+        # and keep checking the other keys first -- an exact match on
+        # a working component still EXCLUDEs.
+        uncertain = False
 
         npi = identity.get("npi")
         if npi and self.enabled and str(npi).strip() in self.excluded_npis:
             return ("EXCLUDED", "npi_excluded")
+        if npi and self.npi_unavailable:
+            uncertain = True
 
         if self.names_enabled:
             ln = identity.get("lastname")
@@ -464,9 +533,21 @@ class Watchlist:
             st = identity.get("state")
             if bn and st and (bn, st) in self._name_index["bus_keys"]:
                 return ("EXCLUDED", "busname_exact")
+        elif self.names_unavailable:
+            # The name index cannot be read: any identity it would
+            # have screened is unverifiable.
+            ln = identity.get("lastname")
+            fn = identity.get("firstname")
+            dob = identity.get("dob")
+            bn = identity.get("busname")
+            st = identity.get("state")
+            if (ln and fn and dob) or (bn and st):
+                uncertain = True
 
         if review_reason is not None:
             return ("REVIEW", review_reason)
+        if uncertain:
+            return ("REVIEW", "screening_unavailable")
         return ("CLEAR", "clear")
 
     def candidates_by_dob(self, dob: Optional[str]) -> Tuple[Tuple[str, str], ...]:
@@ -495,13 +576,34 @@ class Watchlist:
 
     @classmethod
     def disabled(cls) -> "Watchlist":
-        return cls()
+        """Screening off by explicit choice. The operator (or the
+        calling code) deliberately chose no identity screening, and
+        that choice is recorded on the instance
+        (``explicitly_disabled``). This is the ONLY way screening is
+        off: a list that was configured but cannot be read is
+        unavailable, never off -- see Watchlist.unavailable()."""
+        return cls(explicitly_disabled=True)
+
+    @classmethod
+    def unavailable(cls) -> "Watchlist":
+        """Screening data unavailable. The default loader returns this
+        when no list was configured at all (no env var, no file):
+        nobody chose screening off, so the data is unavailable and
+        claims carrying identity are HELD (REVIEW /
+        "screening_unavailable"), never cleared. An operator that
+        wants screening off must choose it explicitly
+        (Watchlist.disabled())."""
+        wl = cls()
+        wl.npi_unavailable = True
+        wl.names_unavailable = True
+        return wl
 
 
 def resolve_watchlist_path() -> Optional[str]:
     """Where the default NPI list comes from: the env var wins, else
     ``watchlist.txt`` in the working directory when it exists, else
-    None (screening off)."""
+    None (no list configured -- the default loader treats that as
+    unavailable, not off)."""
     env_path = os.environ.get(WATCHLIST_ENV_VAR)
     if env_path:
         return env_path
@@ -512,9 +614,9 @@ def resolve_watchlist_path() -> Optional[str]:
 def resolve_watchlist_names_path() -> Optional[str]:
     """Where the default name index comes from: the env var wins,
     else ``watchlist-names.txt`` in the working directory when it
-    exists, else None (name screening off). Resolved independently
-    of the NPI list, so one component can be on while the other is
-    off."""
+    exists, else None (no name index configured). Resolved
+    independently of the NPI list, so one component can be on while
+    the other is off."""
     env_path = os.environ.get(WATCHLIST_NAMES_ENV_VAR)
     if env_path:
         return env_path
@@ -526,7 +628,12 @@ def _load_default() -> Watchlist:
     npi_path = resolve_watchlist_path()
     names_path = resolve_watchlist_names_path()
     if npi_path is None and names_path is None:
-        return Watchlist.disabled()
+        # No list configured at all. This is NOT "screening off":
+        # nobody chose that, so the screening data is unavailable
+        # and claims carrying identity are HELD (fail-closed). An
+        # operator that wants screening off must choose it explicitly
+        # (Watchlist.disabled()).
+        return Watchlist.unavailable()
     return Watchlist(npi_path, names_path)
 
 
@@ -564,10 +671,12 @@ def get_default_watchlist() -> Watchlist:
     The mtime check is two stat calls per invocation and takes no
     lock; only a detected change takes the lock, and the change is
     re-checked inside the lock, so concurrent callers cannot reload
-    twice or observe a half-loaded list. Never raises; returns a
-    disabled instance when no list is configured. Callers that need a
-    specific list should construct Watchlist(path, names_path)
-    directly and pass it in."""
+    twice or observe a half-loaded list. Never raises; returns an
+    unavailable instance when no list is configured (fail-closed --
+    see _load_default). Callers that need a specific list should
+    construct Watchlist(path, names_path) directly and pass it in.
+    Callers that want screening off must pass
+    Watchlist.disabled() explicitly."""
     global _default_watchlist
     wl = _default_watchlist
     if wl is None:

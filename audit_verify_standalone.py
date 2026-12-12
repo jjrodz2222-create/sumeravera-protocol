@@ -77,6 +77,18 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
     import gate1_ingress
     import local_ledger
     from sumeravera_core import verify_ingress_packet
+    from watchlist import Watchlist
+
+    # The core checks below exercise the verify path without identity
+    # screening and without a ledger record. Both are explicit choices
+    # (fail-closed, 2026-12-09): screening off via
+    # Watchlist.disabled(), no ledger via allow_no_ledger=True.
+    # Neither is a silent default.
+    def _verify(payload, sig, nonce, ts):
+        return verify_ingress_packet(
+            payload, sig, nonce, ts,
+            watchlist=Watchlist.disabled(), allow_no_ledger=True,
+        )
 
     payload = b'{"state": "InvariantLocked", "action": "audit_probe"}'
     now = time.time()
@@ -112,19 +124,19 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
     n1 = f"audit-core-{int(now * 1000)}"
     _check(
         "Core verifies a valid packet",
-        verify_ingress_packet(payload, _sign(secret, n1, now, payload), n1, now)
+        _verify(payload, _sign(secret, n1, now, payload), n1, now)
         is True,
     )
     _check(
         "Core rejects a replay of the same packet",
-        verify_ingress_packet(payload, _sign(secret, n1, now, payload), n1, now)
+        _verify(payload, _sign(secret, n1, now, payload), n1, now)
         is False,
     )
     n2 = f"audit-core-stale-{int(now)}"
     old_ts = now - 301
     _check(
         "Core rejects a stale (> 300s) packet",
-        verify_ingress_packet(
+        _verify(
             payload, _sign(secret, n2, old_ts, payload), n2, old_ts
         )
         is False,
@@ -132,8 +144,8 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
     n3 = f"audit-core-bad-{int(now * 1000)}"
     _check(
         "Core rejects a bad signature and does not consume the nonce",
-        verify_ingress_packet(payload, "00" * 32, n3, now) is False
-        and verify_ingress_packet(
+        _verify(payload, "00" * 32, n3, now) is False
+        and _verify(
             payload, _sign(secret, n3, now, payload), n3, now
         )
         is True,

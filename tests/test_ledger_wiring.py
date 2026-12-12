@@ -72,10 +72,20 @@ def test_verified_packet_appends_ledger_entry():
     conn.close()
 
 
-def test_verified_packet_without_ledger_still_verifies():
+def test_verified_packet_without_ledger_requires_explicit_mode():
+    # Fail-closed (2026-12-09, Historical Fraud Replay 001): a
+    # verification with no ledger connection and no explicit
+    # no-ledger mode is HELD (verified=False), never verified
+    # without a trail. The old name of this test asserted the
+    # opposite; the contract changed, so the test changed with it.
     now = _now()
     nonce = f"lw-b-{int(now * 1000)}"
-    assert verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now) is True
+    assert verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now) is False
+    # The same packet verifies once the operator explicitly chooses
+    # no-ledger mode -- and the HOLD did not consume its nonce.
+    assert verify_ingress_packet(
+        PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
+    ) is True
 
 
 def test_rejected_packet_appends_nothing():

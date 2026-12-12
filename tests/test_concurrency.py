@@ -131,7 +131,9 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
     def fn(tid, i):
         nonce = f"cc-n-{tid}-{i}"
         now = _now()
-        return verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now)
+        return verify_ingress_packet(
+            PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
+        )
 
     results = _run_threads(n_threads, n_iters, fn)
     flat = [r for per_thread in results for r in per_thread]
@@ -157,7 +159,9 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
         nonce = "cc-n-0-0"
         now = _now()
         replayed.append(
-            verify_ingress_packet(PAYLOAD, _sig(nonce, now), nonce, now)
+            verify_ingress_packet(
+                PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
+            )
         )
 
     t = threading.Thread(target=_replay)

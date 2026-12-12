@@ -61,6 +61,14 @@ def run_benchmark(iterations=DEFAULT_ITERATIONS):
     import edge_guardian as eg
     import local_ledger
     from sumeravera_core import verify_ingress_packet
+    from watchlist import Watchlist
+
+    # The benchmark exercises the verify path without identity
+    # screening and without a ledger record. Both are explicit choices
+    # (fail-closed, 2026-12-09): screening off via
+    # Watchlist.disabled(), no ledger via allow_no_ledger=True.
+    # Neither is a silent default. (The extra read-only nonce SELECT
+    # in the replay check is part of the measured path.)
 
     payload = b'{"benchmark": true, "metric": "latency"}'
     results = {}
@@ -71,7 +79,8 @@ def run_benchmark(iterations=DEFAULT_ITERATIONS):
         ts = time.time()
         nonce = f"bench_core_{i}_{int(ts * 1000)}"
         assert verify_ingress_packet(
-            payload, _sign(secret, nonce, ts, payload), nonce, ts
+            payload, _sign(secret, nonce, ts, payload), nonce, ts,
+            watchlist=Watchlist.disabled(), allow_no_ledger=True,
         )
     elapsed = time.perf_counter() - start
     results["core_ingress"] = {

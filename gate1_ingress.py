@@ -32,12 +32,16 @@ Three-tier routing (status codes mirror the console's historical tiers):
                         rejected payload can never pollute it.
 
 Identity screening (Gates 2 and 3, gates.py) is additive: it runs
-after the guardian verifies the frame, and only when a watchlist is
-configured -- with no list file, screening is off and routing is
-unchanged. Note the ordering consequence: the guardian records the
-nonce during verification, before the identity check runs, so on this
-path an identity-rejected or identity-held packet's nonce IS consumed
-(unlike POST /verify, where the check runs before nonce registration).
+after the guardian verifies the frame. Screening is off only when a
+watchlist is explicitly disabled (``Watchlist.disabled()``) -- with
+no list configured, or a configured list unreadable, the screening
+data is unavailable and an identity-bearing packet is held for
+review (REBALANCING / HELD_FOR_REVIEW), never routed as verified
+(fail-closed, 2026-12-09, Historical Fraud Replay 001). Note the
+ordering consequence: the guardian records the nonce during
+verification, before the identity check runs, so on this path an
+identity-rejected or identity-held packet's nonce IS consumed
+(unlike POST /verify, where the check runs before the nonce claim).
 The packet is still quarantined or held and never reaches the ledger
 either way.
 
@@ -89,12 +93,18 @@ class Gate1:
         own separate in-memory database).
 
     Pass one or the other, not both. When neither is given, the gate
-    verifies and routes but records nothing.
+    HOLDS every packet (REBALANCING / HELD_FOR_REVIEW, reason
+    "ledger_unavailable"): an authorization that cannot be audited
+    must never be accepted. This guard is always on (Director
+    decision, 2026-12-12); there is no production-mode opt-in. The
+    only off-state is the explicit, named ``allow_no_ledger=True``
+    for deliberate non-production use.
 
     ``watchlist`` is a watchlist.Watchlist instance; None means "use
     the process default" (SUMERAVERA_WATCHLIST_PATH or watchlist.txt in
-    the working directory, else screening off). Pass
-    watchlist.Watchlist.disabled() to force screening off.
+    the working directory, else the screening data is unavailable --
+    fail-closed, so an identity-bearing packet is held for review).
+    Pass watchlist.Watchlist.disabled() to force screening off.
     """
 
     def __init__(
@@ -103,6 +113,7 @@ class Gate1:
         ledger_conn=None,
         ledger_db_path: Optional[str] = None,
         watchlist=None,
+        allow_no_ledger: bool = False,
     ) -> None:
         if ledger_conn is not None and ledger_db_path is not None:
             raise ValueError("pass ledger_conn or ledger_db_path, not both")
@@ -110,6 +121,7 @@ class Gate1:
         self.ledger_conn = ledger_conn
         self.ledger_db_path = ledger_db_path
         self.watchlist = watchlist
+        self.allow_no_ledger = allow_no_ledger
         self._ledger_local = threading.local()
 
     def _ledger_connection(self):
@@ -151,6 +163,26 @@ class Gate1:
         drift_ms (None when quarantined), ledger_seq and ledger_hash
         (None when quarantined or when no ledger connection was given).
         """
+        # Production guard, always on: no ledger configured and no
+        # explicit allow_no_ledger -> hold, never accept. Checked
+        # before the guardian so the nonce is not consumed and the
+        # packet can be re-presented once a ledger exists.
+        if (
+            self.ledger_conn is None
+            and self.ledger_db_path is None
+            and not self.allow_no_ledger
+        ):
+            return {
+                "tier": "REBALANCING",
+                "status_code": 202,
+                "action": "HELD_FOR_REVIEW",
+                "reason": "ledger_unavailable",
+                "nonce": nonce,
+                "drift_ms": None,
+                "ledger_seq": None,
+                "ledger_hash": None,
+            }
+
         verified = self.guardian.verify_edge_ingress(
             payload, signature, nonce, timestamp
         )
@@ -171,8 +203,10 @@ class Gate1:
         # REBALANCING (202) regardless of the anomaly index -- but, unlike
         # drifted REBALANCING, a held packet is NOT appended to the
         # ledger. Runs after the guardian verifies the frame and before
-        # anything is recorded. When no watchlist is configured this step
-        # is a no-op and routing is unchanged.
+        # anything is recorded. When screening is off by explicit
+        # choice this step is a no-op and routing is unchanged; when
+        # the screening data is unavailable, an identity-bearing
+        # packet is held (REVIEW / "screening_unavailable").
         wl = self.watchlist if self.watchlist is not None else get_default_watchlist()
         identity = screen_identity(payload, wl)
         if identity.verdict == "EXCLUDED":

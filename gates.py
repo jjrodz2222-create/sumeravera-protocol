@@ -13,10 +13,16 @@ Verdicts (see GATES.md):
   * EXCLUDED -- an exact identity match (Gate 2). The provider IS
     excluded; the packet is rejected outright and never reaches the
     ledger, and on the HTTP path it does not consume its nonce.
-  * REVIEW   -- a near-match (Gate 3) or an exact name with a
-    mismatched ZIP (Gate 2). The packet is HELD for secondary review:
-    HTTP 202 / Gate 1 REBALANCING, no ledger entry, nonce not
-    consumed on the HTTP path. REVIEW counts as NOT verified.
+  * REVIEW   -- a near-match (Gate 3), an exact name with a
+    mismatched ZIP (Gate 2), or screening data that is unavailable
+    for a component the claim carries (reason
+    "screening_unavailable"). The packet is HELD for secondary
+    review: HTTP 202 / Gate 1 REBALANCING, no ledger entry, nonce
+    not consumed on the HTTP path. REVIEW counts as NOT verified.
+    Screening is off only by explicit choice
+    (``Watchlist.disabled()``); an unconfigured or unreadable list
+    is unavailable, never silently off (fail-closed, 2026-12-09,
+    Historical Fraud Replay 001).
 
 Gate 2 -- exact identity (watchlist.Watchlist.screen_exact)
 -----------------------------------------------------------
@@ -77,10 +83,17 @@ class ScreeningResult(NamedTuple):
     ("npi_excluded", "name_exact", "fuzzy_dob_typo", ...). ``verified``
     is True only for CLEAR -- EXCLUDED and REVIEW both count as not
     verified, so a held or rejected packet never enters the ledger.
+
+    ``ledger_seq`` / ``ledger_hash`` are set only by
+    sumeravera_core when a ledger entry is written for a CLEAR
+    packet; they are None for REVIEW, EXCLUDED, and no-ledger-mode
+    verdicts.
     """
 
     verdict: str
     reason: str
+    ledger_seq: Optional[int] = None
+    ledger_hash: Optional[str] = None
 
     @property
     def verified(self) -> bool:
@@ -149,8 +162,13 @@ def screen_identity(payload: bytes, watchlist=None) -> ScreeningResult:
     ``watchlist`` is a watchlist.Watchlist instance; None means "use
     the process default" (SUMERAVERA_WATCHLIST_PATH /
     SUMERAVERA_WATCHLIST_NAMES_PATH or watchlist.txt /
-    watchlist-names.txt in the working directory, else screening off).
-    Pass watchlist.Watchlist.disabled() to force screening off.
+    watchlist-names.txt in the working directory). Screening is off
+    only by explicit choice: pass watchlist.Watchlist.disabled() to
+    force screening off. A default watchlist with no list configured,
+    or a configured list that cannot be read, is UNAVAILABLE
+    (fail-closed, 2026-12-09): a claim carrying identity that
+    component would have screened is HELD (REVIEW /
+    "screening_unavailable"), never cleared.
 
     Order: Gate 2 exact first (EXCLUDED wins outright); then Gate 3
     fuzzy (REVIEW only); otherwise CLEAR. A claim with no identity
@@ -158,12 +176,16 @@ def screen_identity(payload: bytes, watchlist=None) -> ScreeningResult:
     malformed payload; a non-JSON payload has no identity fields.
     """
     wl = watchlist if watchlist is not None else get_default_watchlist()
-    if not wl.screening_enabled:
+    if not wl.screening_enabled and not wl.screening_unavailable:
         return ScreeningResult("CLEAR", "screening_off")
     identity = extract_provider_identity(payload)
     verdict, reason = wl.screen_exact(identity)
     if verdict == "EXCLUDED":
         return ScreeningResult("EXCLUDED", reason)
     if verdict == "REVIEW":
+        # Gate 2 REVIEW: an exact name with a mismatched ZIP (the
+        # same name and birth date, a different address), or
+        # screening data unavailable for a component the claim
+        # carries. Ambiguous or unverifiable evidence either way.
         return ScreeningResult("REVIEW", reason)
     return _fuzzy_screen(identity, wl)

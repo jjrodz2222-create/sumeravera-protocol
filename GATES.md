@@ -81,14 +81,15 @@ which is staged and recorded. REVIEW counts as NOT verified, so
 |---|---|---|---|
 | CLEAR    | No identity match (or screening off) | 200 + ledger entry | STABLE / REBALANCING by drift, ledger entry |
 | EXCLUDED | Exact identity match, or integrity failure (reason says which) | 401 | QUARANTINE (403) |
-| REVIEW   | Near-match held for secondary review | 202, no ledger entry | REBALANCING (202), no ledger entry |
+| REVIEW   | Near-match, or screening / ledger data unavailable, held for secondary review | 202, no ledger entry | REBALANCING (202), no ledger entry |
 
 EXCLUDED covers both identity exclusion and integrity failure; the
 reason string distinguishes them (`npi_excluded`, `name_exact`,
 `bad_signature`, `replay`, `stale_timestamp`, ...). REVIEW reasons
 are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
 `fuzzy_firstname_initial`, `fuzzy_lastname_similar`,
-`fuzzy_busname_similar`, and `name_zip_mismatch`.
+`fuzzy_busname_similar`, `name_zip_mismatch`,
+`screening_unavailable`, and `ledger_unavailable`.
 
 ## Design rules
 
@@ -100,12 +101,24 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     near-identical birth date. The protocol cannot tell those apart,
     so it holds the packet for a human (or a downstream review queue)
     instead of silently dropping a legitimate claim.
-  * Unconfigured = screening off. With no list files, Gates 2 and 3
-    are no-ops and the protocol behaves exactly as before (fail-open
-    for identity, fail-closed for integrity).
+  * Unconfigured is unavailable, not off. With no list files
+    configured, or a configured list file that cannot be read or
+    loads zero entries, the screening data is UNAVAILABLE and a
+    claim carrying identity that component would have screened is
+    HELD (REVIEW / "screening_unavailable"), never cleared
+    (fail-closed, 2026-12-09, Historical Fraud Replay 001). Screening
+    is off only by explicit choice (``Watchlist.disabled()``). A
+    component with no configured path is off -- one component can be
+    on while the other is off -- but data that was configured and
+    then went away is a failure, not an off-state. Likewise a
+    verification with no ledger connection and no explicit no-ledger
+    mode is HELD (REVIEW / "ledger_unavailable"), never verified
+    without a trail.
   * One source of truth for the check order.
     `sumeravera_core._screen_ingress_packet` runs the full sequence
-    (window -> key -> HMAC -> identity -> replay -> ledger);
+    (window -> key -> HMAC -> identity -> ledger availability ->
+    replay check -> atomic nonce claim -> ledger append by the claim
+    holder only -> claim commit);
     `verify_ingress_packet` (boolean) and `screen_ingress_packet`
     (verdict) are thin wrappers over it, so the two can never drift
     apart. `screen_ingress_packet` lives in `sumeravera_core.py`
@@ -113,6 +126,17 @@ are `fuzzy_dob_typo`, `fuzzy_firstname_prefix`,
     primitives that live there; `gates.py` holds only the
     identity-screening verdicts (Gate 2 exact via
     `watchlist.screen_exact`, Gate 3 fuzzy).
+  * One authorization, one committed record. The nonce claim is an
+    atomic INSERT taken before the ledger append: exactly one
+    concurrent presentation of a nonce wins it and appends; every
+    other presentation is rejected as a replay before appending, and
+    the rejected attempt is recorded in the separate
+    `rejected_attempts` audit in the nonce store -- never as an
+    entry in the verification ledger. If the append fails, the claim
+    is released and the packet can be re-presented. Process death
+    between claim and commit leaves the nonce blocked until the
+    300s prune: fail-closed, at an availability cost for that one
+    nonce (2026-12-11).
   * A held packet never enters the verified ledger. REVIEW is
     verified=False on both paths, including Gate 1's REBALANCING
     tier for REVIEW (which records no ledger entry, unlike drifted

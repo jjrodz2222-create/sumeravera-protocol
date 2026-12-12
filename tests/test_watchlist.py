@@ -142,7 +142,7 @@ def test_core_accepts_fresh_packet_within_window():
     payload = _claim(LEGIT_NPI)
     assert verify_ingress_packet(
         payload, _sig(nonce, now, payload), nonce, now,
-        watchlist=Watchlist.disabled(),
+        watchlist=Watchlist.disabled(), allow_no_ledger=True,
     ) is True
 
 
@@ -162,7 +162,8 @@ def test_core_accepts_legitimate_npi_with_list_loaded():
     nonce = _nonce("wl-legit")
     payload = _claim(LEGIT_NPI)
     assert verify_ingress_packet(
-        payload, _sig(nonce, now, payload), nonce, now, watchlist=wl
+        payload, _sig(nonce, now, payload), nonce, now, watchlist=wl,
+        allow_no_ledger=True,
     ) is True
 
 
@@ -176,7 +177,8 @@ def test_core_identity_rejection_does_not_consume_nonce():
     # Same packet, screening off: the nonce was never consumed, so it
     # verifies now (as if the provider had left the list).
     assert verify_ingress_packet(
-        payload, sig, nonce, now, watchlist=Watchlist.disabled()
+        payload, sig, nonce, now, watchlist=Watchlist.disabled(),
+        allow_no_ledger=True,
     ) is True
 
 
@@ -186,7 +188,8 @@ def test_core_non_json_payload_unaffected_by_list():
     nonce = _nonce("wl-raw")
     payload = b'{"gate": 1}'
     assert verify_ingress_packet(
-        payload, _sig(nonce, now, payload), nonce, now, watchlist=wl
+        payload, _sig(nonce, now, payload), nonce, now, watchlist=wl,
+        allow_no_ledger=True,
     ) is True
 
 
@@ -222,7 +225,8 @@ def test_no_list_screening_off_both_paths():
     nonce = _nonce("wl-off")
     payload = _claim(EXCLUDED_NPI)
     assert verify_ingress_packet(
-        payload, _sig(nonce, now, payload), nonce, now, watchlist=disabled
+        payload, _sig(nonce, now, payload), nonce, now, watchlist=disabled,
+        allow_no_ledger=True,
     ) is True
     gate, conn = _gate(disabled)
     nonce2 = _nonce("wl-off2")

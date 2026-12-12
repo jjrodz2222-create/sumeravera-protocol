@@ -13,9 +13,13 @@ Modes:
                    remains in the gate path.
   gate1-perthread  Each thread opens its own ledger connection to the same
                    file DB + its own Gate1 (own guardian).
-  core-nonce       sumeravera_core.verify_ingress_packet(ledger_conn=None)
-                   -- the per-thread nonce connection (WAL mode, bounded
-                   retry on busy), N threads.
+  core-nonce       sumeravera_core.verify_ingress_packet with explicit
+                   no-ledger mode (allow_no_ledger=True) and screening
+                   explicitly off -- the per-thread nonce connection
+                   (WAL mode, bounded retry on busy), N threads. The
+                   load test measures the nonce path, so both choices
+                   are explicit, never silent defaults (fail-closed,
+                   2026-12-09).
   ledger-only      Direct local_ledger.append_state_entry, per-thread
                    connections to the same file DB -- isolates ledger appends.
 
@@ -102,6 +106,7 @@ def main():
         import local_ledger
     elif args.mode == "core-nonce":
         import sumeravera_core
+        from watchlist import Watchlist
     elif args.mode == "ledger-only":
         import local_ledger
 
@@ -154,7 +159,10 @@ def main():
                         ok = r["status_code"] in (200, 202)
                     elif args.mode == "core-nonce":
                         ok = sumeravera_core.verify_ingress_packet(
-                            PAYLOAD, sign(nonce, ts), nonce, ts)
+                            PAYLOAD, sign(nonce, ts), nonce, ts,
+                            watchlist=Watchlist.disabled(),
+                            allow_no_ledger=True,
+                        )
                         note_outcome("verified" if ok else "rejected")
                     elif args.mode == "ledger-only":
                         seq, _h = local_ledger.append_state_entry(conn, {
