@@ -156,6 +156,27 @@ def _get_nonce_conn():
                             reason TEXT
                         )
                     """)
+                    # Durable payment identity (2026-12-12): the
+                    # nonce cache above is a short-window (300s)
+                    # replay layer and is pruned; a payment ID must
+                    # outlive it. payment_identities is NEVER
+                    # pruned: one permanent row per payment ID ever
+                    # claimed, with its packet binding and state.
+                    # After the cache prunes, an aged identity is
+                    # still known -- committed retrieves its
+                    # original receipt, claimed-unknown holds for
+                    # reconciliation, a different packet rejects --
+                    # and can never silently re-authorize as new.
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS payment_identities (
+                            payment_id TEXT PRIMARY KEY,
+                            state TEXT NOT NULL DEFAULT 'claimed',
+                            payload_hash TEXT,
+                            ledger_seq INTEGER,
+                            ledger_hash TEXT,
+                            first_seen REAL
+                        )
+                    """)
                 break
             except sqlite3.OperationalError as e:
                 last_exc = e
@@ -195,6 +216,10 @@ def register_nonce(nonce: str, timestamp: float) -> bool:
     for attempt in range(_NONCE_MAX_ATTEMPTS):
         try:
             with _get_nonce_conn() as conn:
+                conn.execute(
+                    "INSERT INTO payment_identities "
+                    "(payment_id, state, first_seen) "
+                    "VALUES (?, 'committed', ?)", (nonce, timestamp))
                 conn.execute("INSERT INTO seen_nonces (nonce, timestamp, state) VALUES (?, ?, 'committed')", (nonce, timestamp))
             return True
         except sqlite3.IntegrityError:
@@ -215,11 +240,15 @@ def claim_nonce(nonce: str, timestamp: float, payload_hash: Optional[str] = None
     and must be rejected WITHOUT appending to the ledger. The winner
     appends its ledger entry and then commit_nonce_claim()s; if the
     append fails it release_nonce_claim()s so the packet can be
-    re-presented. Crash window, named honestly: process death after a
-    successful claim and before append/commit leaves a 'claimed' row
-    that blocks this one nonce until the 300s prune. That is
+    re-presented. The claim also writes the permanent
+    payment_identities tombstone in the same transaction: identity
+    outlives the 300s nonce cache. Crash window, named honestly:
+    process death after a successful claim and before append/commit
+    leaves a 'claimed' identity that holds this payment ID for
+    reconciliation indefinitely (no prune re-opens it). That is
     fail-closed -- no duplicate authorization, no duplicate ledger
-    entry -- at an availability cost for that nonce only. Raises
+    entry -- at an availability cost for that payment ID only,
+    until an operator reconciles it. Raises
     sqlite3.OperationalError when the nonce store itself is
     unavailable after retries: an unavailable store must never read
     as a duplicate."""
@@ -228,6 +257,16 @@ def claim_nonce(nonce: str, timestamp: float, payload_hash: Optional[str] = None
     for attempt in range(_NONCE_MAX_ATTEMPTS):
         try:
             with _get_nonce_conn() as conn:
+                # Tombstone first, same transaction: if this
+                # payment ID was EVER claimed before (even if its
+                # nonce-cache row has long pruned), the PRIMARY KEY
+                # refuses a second claim.
+                conn.execute(
+                    "INSERT INTO payment_identities "
+                    "(payment_id, state, payload_hash, first_seen) "
+                    "VALUES (?, 'claimed', ?, ?)",
+                    (nonce, payload_hash, timestamp),
+                )
                 conn.execute(
                     "INSERT INTO seen_nonces "
                     "(nonce, timestamp, state, payload_hash) "
@@ -248,11 +287,15 @@ def claim_nonce(nonce: str, timestamp: float, payload_hash: Optional[str] = None
 
 def release_nonce_claim(nonce: str):
     """Release an uncommitted claim after a failed ledger append, so
-    the packet keeps its nonce and can be re-presented. Only a
-    'claimed' row is ever deleted; a committed nonce is never
-    released. If the release itself ultimately fails, the claimed row
-    still blocks the nonce until the prune -- fail-closed -- and the
-    original LedgerError is what propagates to the caller."""
+    the packet keeps its nonce and can be re-presented. Release is
+    only for a KNOWN failed append (no entry was written): both the
+    nonce-cache row and the payment_identities tombstone are
+    deleted, so the identity is genuinely unused again. Only
+    'claimed' rows are ever deleted; a committed identity is never
+    released. If the release itself ultimately fails, the claimed
+    identity holds the payment ID for reconciliation indefinitely
+    -- fail-closed -- and the original LedgerError is what
+    propagates to the caller."""
     for attempt in range(_NONCE_MAX_ATTEMPTS):
         try:
             with _get_nonce_conn() as conn:
@@ -260,21 +303,28 @@ def release_nonce_claim(nonce: str):
                     "DELETE FROM seen_nonces WHERE nonce = ? AND state = 'claimed'",
                     (nonce,),
                 )
+                conn.execute(
+                    "DELETE FROM payment_identities "
+                    "WHERE payment_id = ? AND state = 'claimed'",
+                    (nonce,),
+                )
             return
         except sqlite3.OperationalError as e:
             if _is_busy(e) and attempt < _NONCE_MAX_ATTEMPTS - 1:
                 time.sleep(_backoff(attempt))
                 continue
-            return  # claimed row blocks until prune; fail-closed
+            return  # claimed identity holds for reconciliation; fail-closed
 
 
 def commit_nonce_claim(nonce: str, ledger_seq=None, ledger_hash=None):
     """Mark a claimed nonce committed after its ledger entry is
-    written (or immediately, in explicit no-ledger mode). Best-effort:
-    the packet is already verified and recorded, so a failure here
-    must not fail it -- the 'claimed' row still blocks replay exactly
-    as a committed row does, and the prune clears it on the same
-    schedule. The state column distinguishes crash windows, not
+    written (or immediately, in explicit no-ledger mode), in both
+    the nonce cache and the permanent payment_identities tombstone.
+    Best-effort: the packet is already verified and recorded, so a
+    failure here must not fail it -- the 'claimed' identity still
+    blocks re-authorization exactly as a committed one does (a
+    retry retrieves from the ledger entry and heals the state).
+    The state column distinguishes crash windows, not
     authorization."""
     for attempt in range(_NONCE_MAX_ATTEMPTS):
         try:
@@ -285,6 +335,21 @@ def commit_nonce_claim(nonce: str, ledger_seq=None, ledger_hash=None):
                     "ledger_hash = COALESCE(?, ledger_hash) "
                     "WHERE nonce = ?",
                     (ledger_seq, ledger_hash, nonce),
+                )
+                # Upsert: a claim taken before the tombstone
+                # existed (legacy) gains its permanent identity
+                # here, at commit.
+                conn.execute(
+                    "INSERT INTO payment_identities "
+                    "(payment_id, state, ledger_seq, ledger_hash, first_seen) "
+                    "VALUES (?, 'committed', ?, ?, ?) "
+                    "ON CONFLICT(payment_id) DO UPDATE SET "
+                    "state = 'committed', "
+                    "ledger_seq = COALESCE(excluded.ledger_seq, "
+                    "payment_identities.ledger_seq), "
+                    "ledger_hash = COALESCE(excluded.ledger_hash, "
+                    "payment_identities.ledger_hash)",
+                    (nonce, ledger_seq, ledger_hash, time.time()),
                 )
             return
         except sqlite3.OperationalError as e:
@@ -355,15 +420,33 @@ def _payload_binding(payload: bytes, nonce: str, timestamp: float,
 
 
 def _lookup_nonce(nonce: str):
-    """(state, payload_hash, ledger_seq, ledger_hash) for a nonce,
-    or None. Prunes expired rows first (300s retention bounds the
-    retrieval window)."""
+    """(state, payload_hash, ledger_seq, ledger_hash) for a payment
+    ID, or None if the identity was never claimed. Merges the
+    short-window nonce cache (pruned at 300s) with the permanent
+    payment_identities tombstone (never pruned): identity outlives
+    the cache, so an aged payment ID is still known and can never
+    silently re-authorize as new (2026-12-12). 'committed' wins
+    over 'claimed' when the two disagree (crash between append and
+    state heal); a non-NULL binding/receipt wins over NULL."""
     prune_expired_nonces(time.time())
     with _get_nonce_conn() as conn:
-        return conn.execute(
+        cache = conn.execute(
             "SELECT state, payload_hash, ledger_seq, ledger_hash "
             "FROM seen_nonces WHERE nonce = ?", (nonce,)
         ).fetchone()
+        tomb = conn.execute(
+            "SELECT state, payload_hash, ledger_seq, ledger_hash "
+            "FROM payment_identities WHERE payment_id = ?", (nonce,)
+        ).fetchone()
+    if cache is None:
+        return tomb
+    if tomb is None:
+        return cache  # legacy claim predating the tombstone
+    state = "committed" if "committed" in (cache[0], tomb[0]) else "claimed"
+    binding = tomb[1] if tomb[1] is not None else cache[1]
+    seq = tomb[2] if tomb[2] is not None else cache[2]
+    entry_hash = tomb[3] if tomb[3] is not None else cache[3]
+    return state, binding, seq, entry_hash
 
 
 def _find_ledger_receipt(ledger_conn, nonce: str):
@@ -373,6 +456,24 @@ def _find_ledger_receipt(ledger_conn, nonce: str):
     writes a second one."""
     import json as _json
 
+    # Fast path: the payment_id column (UNIQUE index) added
+    # 2026-12-12. Legacy ledgers without the column, and legacy
+    # rows not yet backfilled (payment_id NULL), fall through to
+    # the payload scan below.
+    try:
+        row = ledger_conn.execute(
+            "SELECT sequence_id, entry_hash, payload FROM state_ledger "
+            "WHERE payment_id = ?", (nonce,)
+        ).fetchone()
+    except Exception:
+        row = None
+    if row is not None:
+        seq, entry_hash, payload_str = row
+        try:
+            entry = _json.loads(payload_str)
+        except Exception:
+            entry = {}
+        return seq, entry_hash, entry.get("payload_hash")
     rows = ledger_conn.execute(
         "SELECT sequence_id, entry_hash, payload FROM state_ledger "
         "ORDER BY sequence_id"
@@ -463,13 +564,17 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     re-presented) -> claim commit.
 
     Crash window, named honestly: process death after a successful
-    claim and before append leaves a 'claimed' row; a retry then
-    holds REVIEW reconciliation_required until the 300s prune (no
-    fresh authorization clears the uncertainty). Death after the
+    claim and before append leaves a 'claimed' permanent identity;
+    a retry then holds REVIEW reconciliation_required indefinitely
+    (the 300s nonce-cache prune does NOT re-open the payment ID;
+    no fresh authorization clears the uncertainty). Death after the
     append committed: the retry retrieves the original receipt from
-    the ledger entry. The nonce/payment ID is the idempotency key
-    to carry to any external processor; the ledger alone does not
-    guarantee one transfer.
+    the ledger entry, however old the identity. The nonce/payment
+    ID is the idempotency key to carry to any external processor;
+    the ledger alone does not guarantee one transfer. A retrieved
+    receipt is read-only evidence (instruction="none_retrieval"),
+    never a new payment instruction; only the original CLEAR
+    carries instruction="authorize_once".
 
     Verdicts: "CLEAR" (verified=True; nonce consumed, ledger entry
     written and its sequence/hash carried on the result, unless the
@@ -529,8 +634,9 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
     # receipt. Same ID + claimed but no committed entry (crash
     # window / commit outcome unknown) -> HOLD REVIEW
     # reconciliation_required: never a fresh authorization to clear
-    # the uncertainty, never EXCLUDED-as-fraud. Retrieval is bounded
-    # by the 300s nonce retention (prune in _lookup_nonce).
+    # the uncertainty, never EXCLUDED-as-fraud. Identity is durable
+    # (payment_identities tombstone + UNIQUE payment_id in the
+    # ledger): none of this expires with the 300s nonce cache.
     binding = _payload_binding(payload, nonce, timestamp, device_id)
     existing = _lookup_nonce(nonce)
     if existing is not None:
@@ -555,13 +661,15 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
             record_rejected_attempt(nonce, "idempotent_retrieval")
             return ScreeningResult("CLEAR", "idempotent_retrieval",
                                    ledger_seq=seq, ledger_hash=entry_hash,
-                                   retrieved=True, payment_id=nonce)
+                                   retrieved=True, payment_id=nonce,
+                                   instruction="none_retrieval")
         if state == "committed" and ledger_conn is None and allow_no_ledger:
             record_rejected_attempt(nonce, "idempotent_retrieval")
             return ScreeningResult("CLEAR", "idempotent_retrieval",
                                    ledger_seq=stored_seq,
                                    ledger_hash=stored_hash,
-                                   retrieved=True, payment_id=nonce)
+                                   retrieved=True, payment_id=nonce,
+                                   instruction="none_retrieval")
         if ledger_conn is None and not allow_no_ledger:
             return ScreeningResult("REVIEW", "ledger_unavailable",
                                    payment_id=nonce)
@@ -621,6 +729,24 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
                 ledger_conn, nonce, timestamp, device_id, binding
             )
         except Exception as e:
+            # The ledger's UNIQUE payment_id refused a second
+            # committed entry: the original entry already stands
+            # (identity/ledger divergence, e.g. restored ledger).
+            # Retrieve that original decision; never release the
+            # identity and never authorize afresh.
+            if isinstance(e, sqlite3.IntegrityError) \
+                    and "payment_id" in str(e):
+                receipt = _find_ledger_receipt(ledger_conn, nonce)
+                if receipt is not None and (
+                        receipt[2] is None or receipt[2] == binding):
+                    seq, entry_hash, _ = receipt
+                    commit_nonce_claim(nonce, seq, entry_hash)
+                    record_rejected_attempt(nonce, "idempotent_retrieval")
+                    return ScreeningResult(
+                        "CLEAR", "idempotent_retrieval",
+                        ledger_seq=seq, ledger_hash=entry_hash,
+                        retrieved=True, payment_id=nonce,
+                        instruction="none_retrieval")
             release_nonce_claim(nonce)
             raise LedgerError(f"ledger append failed: {e}") from e
 
@@ -630,7 +756,8 @@ def _screen_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp
 
     return ScreeningResult("CLEAR", "verified",
                            ledger_seq=ledger_seq, ledger_hash=ledger_hash,
-                           payment_id=nonce)
+                           payment_id=nonce,
+                           instruction="authorize_once")
 
 
 def verify_ingress_packet(payload: bytes, signature: str, nonce: str, timestamp: float, device_id: Optional[str] = None, ledger_conn=None, watchlist=None, allow_no_ledger: bool = False) -> bool:
@@ -713,6 +840,10 @@ async def verify_endpoint(
         "nonce": x_nonce,
         "payment_id": result.payment_id or x_nonce,
         "retrieved": result.retrieved,
+        # Read-only receipt contract: "authorize_once" only on the
+        # original decision; a retrieved receipt is
+        # "none_retrieval" -- evidence, not a new instruction.
+        "instruction": result.instruction,
         "ledger_seq": result.ledger_seq,
         "ledger_hash": result.ledger_hash,
     }

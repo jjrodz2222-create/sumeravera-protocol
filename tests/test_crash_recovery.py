@@ -13,9 +13,11 @@ re-presents the identical packet.
 
 Scenarios:
   1. Crash after claim, before ledger append: re-presentation must
-     NOT authorize (fail-closed); the claimed row blocks the nonce
-     until the 300s prune; after the prune window the packet can
-     succeed exactly once.
+     NOT authorize (fail-closed); the claimed permanent identity
+     holds the payment ID for reconciliation indefinitely -- the
+     300s nonce-cache prune does NOT re-open it (durable payment
+     identity, 2026-12-12; contract change from the earlier
+     prune-then-succeed expectation).
   2. Crash after ledger append, before claim commit / caller ack
      (lost acknowledgment): re-presentation must not create a second
      authorization or a second committed ledger entry.
@@ -157,7 +159,7 @@ def _assert_counts(tmp, ledger_path, nonce, entries, rejected, state):
     assert got == (entries, rejected, state, True), (nonce, got)
 
 
-def test_1_crash_after_claim_before_append_fail_closed_until_prune():
+def test_1_crash_after_claim_before_append_holds_past_prune():
     tmp = _fresh_tmp("svp_crash_claim_")
     ledger_path = _init_ledger(tmp)
     nonce = "nc-crash-after-claim"
@@ -175,7 +177,11 @@ def test_1_crash_after_claim_before_append_fail_closed_until_prune():
     _assert_counts(tmp, ledger_path, nonce, entries=0, rejected=1, state="claimed")
 
     # Deterministic passage of the 300s prune window: age the claimed
-    # row past NONCE_EXPIRY_SECONDS (equivalent to waiting it out).
+    # cache row past NONCE_EXPIRY_SECONDS (equivalent to waiting it
+    # out). Durable identity (2026-12-12): the prune must NOT
+    # re-open this payment ID -- the claimed-unknown identity holds
+    # REVIEW reconciliation_required, no authorization, no entry,
+    # however often it is re-presented.
     check = sqlite3.connect(os.path.join(tmp, "nonce_cache.db"))
     check.execute(
         "UPDATE seen_nonces SET timestamp = ? WHERE nonce = ?",
@@ -184,18 +190,19 @@ def test_1_crash_after_claim_before_append_fail_closed_until_prune():
     check.commit()
     check.close()
 
-    # After prune the packet succeeds exactly once...
-    retry_ts = time.time()
-    retry = _present(nonce, ledger_path, ts=retry_ts)
-    assert retry.verdict == "CLEAR" and retry.verified is True
-    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=1, state="committed")
+    aged = _present(nonce, ledger_path, ts=ts)
+    assert aged.verdict == "REVIEW" and aged.reason == "reconciliation_required"
+    assert aged.verified is False and aged.ledger_seq is None
+    assert aged.instruction == "none"
+    entries, rejected, state, chain_ok = _counts(tmp, ledger_path, nonce)
+    assert (entries, rejected, chain_ok) == (0, 2, True)
+    assert state is None  # cache row pruned; tombstone still holds
 
-    # ...and a retry retrieves that one decision, no second entry.
-    replay = _present(nonce, ledger_path, ts=retry_ts)
-    assert replay.verdict == "CLEAR" and replay.retrieved is True
-    assert replay.ledger_seq == retry.ledger_seq
-    assert replay.ledger_hash == retry.ledger_hash
-    _assert_counts(tmp, ledger_path, nonce, entries=1, rejected=2, state="committed")
+    again_aged = _present(nonce, ledger_path, ts=ts)
+    assert again_aged.verdict == "REVIEW"
+    assert again_aged.reason == "reconciliation_required"
+    entries, rejected, state, chain_ok = _counts(tmp, ledger_path, nonce)
+    assert (entries, rejected, chain_ok) == (0, 3, True)
 
 
 def test_2_crash_after_append_before_commit_lost_ack_exactly_once():

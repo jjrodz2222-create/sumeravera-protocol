@@ -161,10 +161,10 @@ is the durable authorization record; the receipt
   seq/hash, NO new ledger entry, NO new authorization. The
   retrieval is audited in `rejected_attempts` as
   `idempotent_retrieval` so it never reads as a second
-  authorization. Retrieval is bounded by the 300s nonce retention.
+  authorization.
 - Same ID, claimed but no committed entry (crash window, commit
   outcome unknown): REVIEW `reconciliation_required`, held until
-  reconciliation or the 300s prune. Never a fresh authorization to
+  an operator reconciles it. Never a fresh authorization to
   clear the uncertainty; never EXCLUDED-as-fraud.
 - Same ID, different packet: EXCLUDED `replay_payload_mismatch`,
   no receipt, audited. A captured ID cannot retrieve another
@@ -175,3 +175,43 @@ is the durable authorization record; the receipt
   by itself, guarantee only one transfer; the guarantee holds
   only when every downstream instruction is deduplicated on the
   same permanent ID.
+
+### Durable payment identity (2026-12-12)
+
+Payment identity outlives the 300s nonce cache. The cache
+(`seen_nonces`) is only the short-window replay layer and is
+pruned; two permanent records are not:
+
+- `payment_identities` (nonce store, never pruned): one row per
+  payment ID ever claimed, with packet binding and
+  claimed/committed state, written in the same transaction as the
+  claim. A known-failed append releases it (the identity is
+  genuinely unused); a crash does not.
+- `state_ledger.payment_id` under a UNIQUE index: the ledger
+  itself refuses a second committed entry for one payment ID,
+  whatever path appends it. Non-payment entries keep
+  `payment_id` NULL and are unaffected. Pre-existing ledgers are
+  migrated (column added, payment IDs backfilled from payloads);
+  if history already holds two entries for one payment ID,
+  initialization fails closed for operator reconciliation rather
+  than dropping the guarantee.
+
+So after the cache prunes: an aged committed identity retrieves
+its original receipt (same packet) or rejects
+(`replay_payload_mismatch`, different packet); an aged
+claimed-unknown identity holds REVIEW `reconciliation_required`.
+An older or uncertain identity never re-authorizes as new.
+
+### Read-only receipt contract (2026-12-12)
+
+A retrieved receipt is read-only evidence of the original
+decision, not a new payment instruction. This is
+machine-readable on every receipt (`ScreeningResult` and the
+POST /verify response): `instruction="authorize_once"` appears
+only on the original CLEAR that wrote the ledger entry;
+`instruction="none_retrieval"` (with `retrieved=True`) marks a
+retrieved receipt; every non-CLEAR verdict carries
+`instruction="none"`. Consumers and processors must key on
+`payment_id` and treat a retrieval as no new instruction.
+Processor behavior is unverified; the tests stop at the ledger,
+and actual money movement is not claimed.

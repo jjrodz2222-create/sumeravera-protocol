@@ -95,6 +95,17 @@ class ScreeningResult(NamedTuple):
     ``retrieved`` is True when this CLEAR is the ORIGINAL decision
     retrieved by a retry after a lost acknowledgment -- same
     ledger_seq/ledger_hash, no new entry, no new authorization.
+
+    Read-only receipt contract (2026-12-12): ``instruction`` makes
+    the payment-instruction semantics machine-readable.
+    ``"authorize_once"`` appears only on the original CLEAR that
+    wrote the ledger entry. A retrieved receipt carries
+    ``instruction="none_retrieval"``: it is read-only evidence of
+    the original decision, NOT a new payment instruction, and a
+    consumer or processor must treat it as no new instruction
+    (deduplicate on ``payment_id``). Every non-CLEAR verdict
+    carries ``instruction="none"``. Processor behavior is
+    unverified; the tests stop at the ledger.
     """
 
     verdict: str
@@ -103,6 +114,7 @@ class ScreeningResult(NamedTuple):
     ledger_hash: Optional[str] = None
     retrieved: bool = False
     payment_id: Optional[str] = None
+    instruction: str = "none"
 
     @property
     def verified(self) -> bool:
