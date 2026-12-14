@@ -10,10 +10,17 @@ Checks:
   1. Bad signature rejected by the edge guardian.
   2. Replay rejected by the edge guardian (same nonce twice).
   3. Stale timestamp rejected by the edge guardian (> 65s old).
-  4. sumeravera_core.verify_ingress_packet: valid packet accepted, replay
-     rejected, stale timestamp rejected, bad signature rejected, and a bad
-     signature does not consume the nonce (retry with the good signature
-     still verifies).
+  4. sumeravera_core.screen_ingress_packet, asserted on explicit outcomes
+     (verdict / reason / instruction / retrieved / payment_id), not the
+     legacy boolean -- the boolean is True for both the original CLEAR
+     (instruction="authorize_once") and an identical retry retrieving it
+     (instruction="none_retrieval"), so it cannot prove no second
+     authorization: valid packet -> CLEAR/verified/authorize_once;
+     identical retry -> CLEAR/idempotent_retrieval/none_retrieval with
+     the same payment_id; same payment ID with a different payload ->
+     EXCLUDED/replay_payload_mismatch; stale timestamp rejected; bad
+     signature rejected and does not consume the nonce (retry with the
+     good signature still verifies as authorize_once).
   5. Ledger: three appended entries verify; tampering with one entry is
      detected by verify_chain_integrity.
   6. Gate 1: fresh valid packet -> STABLE (200) with a ledger entry;
@@ -76,7 +83,7 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
     import edge_guardian as eg
     import gate1_ingress
     import local_ledger
-    from sumeravera_core import verify_ingress_packet
+    from sumeravera_core import screen_ingress_packet
     from watchlist import Watchlist
 
     # The core checks below exercise the verify path without identity
@@ -84,10 +91,19 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
     # (fail-closed, 2026-12-09): screening off via
     # Watchlist.disabled(), no ledger via allow_no_ledger=True.
     # Neither is a silent default.
-    def _verify(payload, sig, nonce, ts):
-        return verify_ingress_packet(
+    def _screen(payload, sig, nonce, ts):
+        return screen_ingress_packet(
             payload, sig, nonce, ts,
             watchlist=Watchlist.disabled(), allow_no_ledger=True,
+        )
+
+    def _outcome(result):
+        return (
+            result.verdict,
+            result.reason,
+            result.instruction,
+            result.retrieved,
+            result.payment_id,
         )
 
     payload = b'{"state": "InvariantLocked", "action": "audit_probe"}'
@@ -119,36 +135,58 @@ def audit_zero_trust_invariants(target_dir="proof_re"):
         is False,
     )
 
-    # 4. Core verify path: valid, replay, stale, bad signature, and a bad
+    # 4. Core verify path, explicit outcomes: valid, identical retry
+    # (retrieval, not a new authorization), same payment ID with a
+    # different payload (true replay), stale, bad signature, and a bad
     # signature must not consume the nonce.
     n1 = f"audit-core-{int(now * 1000)}"
+    first = _screen(payload, _sign(secret, n1, now, payload), n1, now)
     _check(
-        "Core verifies a valid packet",
-        _verify(payload, _sign(secret, n1, now, payload), n1, now)
-        is True,
+        "Core verifies a valid packet (CLEAR/verified/authorize_once)",
+        _outcome(first) == ("CLEAR", "verified", "authorize_once", False, n1),
     )
+    retry = _screen(payload, _sign(secret, n1, now, payload), n1, now)
     _check(
-        "Core retry retrieves original decision, no second entry",
-        _verify(payload, _sign(secret, n1, now, payload), n1, now)
-        is True,
+        "Core identical retry retrieves original decision "
+        "(CLEAR/idempotent_retrieval/none_retrieval, same payment_id)",
+        _outcome(retry)
+        == ("CLEAR", "idempotent_retrieval", "none_retrieval", True, n1)
+        and retry.payment_id == first.payment_id,
+    )
+    other_payload = b'{"state": "InvariantLocked", "action": "tampered"}'
+    _check(
+        "Core rejects same payment ID with different payload "
+        "(EXCLUDED/replay_payload_mismatch/none)",
+        _outcome(
+            _screen(
+                other_payload,
+                _sign(secret, n1, now, other_payload),
+                n1,
+                now,
+            )
+        )
+        == ("EXCLUDED", "replay_payload_mismatch", "none", False, n1),
     )
     n2 = f"audit-core-stale-{int(now)}"
     old_ts = now - 301
     _check(
-        "Core rejects a stale (> 300s) packet",
-        _verify(
-            payload, _sign(secret, n2, old_ts, payload), n2, old_ts
+        "Core rejects a stale packet (301s old, window is 65s; "
+        "EXCLUDED/stale_timestamp/none)",
+        _outcome(
+            _screen(payload, _sign(secret, n2, old_ts, payload), n2, old_ts)
         )
-        is False,
+        == ("EXCLUDED", "stale_timestamp", "none", False, n2),
     )
     n3 = f"audit-core-bad-{int(now * 1000)}"
     _check(
-        "Core rejects a bad signature and does not consume the nonce",
-        _verify(payload, "00" * 32, n3, now) is False
-        and _verify(
-            payload, _sign(secret, n3, now, payload), n3, now
+        "Core rejects a bad signature (EXCLUDED/bad_signature/none) and "
+        "does not consume the nonce (good retry is authorize_once)",
+        _outcome(_screen(payload, "00" * 32, n3, now))
+        == ("EXCLUDED", "bad_signature", "none", False, n3)
+        and _outcome(
+            _screen(payload, _sign(secret, n3, now, payload), n3, now)
         )
-        is True,
+        == ("CLEAR", "verified", "authorize_once", False, n3),
     )
 
     # 5. Ledger: appends verify; tampering is detected.
