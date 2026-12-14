@@ -128,9 +128,13 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
     os.chdir(tmp)
     n_threads, n_iters = 8, 50
 
+    original_ts = {}
+
     def fn(tid, i):
         nonce = f"cc-n-{tid}-{i}"
         now = _now()
+        if nonce == "cc-n-0-0":
+            original_ts[nonce] = now
         return verify_ingress_packet(
             PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
         )
@@ -160,7 +164,12 @@ def test_concurrent_verify_all_succeed_and_nonce_rows_match():
 
     def _replay():
         nonce = "cc-n-0-0"
-        now = _now()
+        # Identical re-presentation means the original packet, timestamp
+        # included: the binding hashes int(timestamp), so a fresh _now()
+        # that crosses a second boundary is a different packet and is
+        # correctly EXCLUDED as replay_payload_mismatch (the CI flake
+        # in runs #32/#33). Reuse the captured original timestamp.
+        now = original_ts[nonce]
         replayed.append(
             verify_ingress_packet(
                 PAYLOAD, _sig(nonce, now), nonce, now, allow_no_ledger=True
