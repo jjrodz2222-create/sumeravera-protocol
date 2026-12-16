@@ -24,12 +24,25 @@ enforced independently of the ingress binary being rolled back to:
    the drain cannot be verified -- it refuses and (with ``--exec``)
    never launches the rollback command. Availability yields; a
    hold is never bypassed by changing binaries.
+   Launch authorization additionally requires an explicit
+   read-back confirmation that the block is ACTIVE -- fence row
+   engaged=1 in the store AND sentinel present -- immediately
+   before authorizing; an empty queue alone proves neither, and
+   an unconfirmed fence refuses (``fence_not_confirmed``).
 2. The pause sentinel (default ``<db>.authorizations-paused``) is a
    filesystem control-plane signal checked by gate1_ingress in EVERY
    mode (v3 on, flag off, simulated or not) before any
    authorization. It is engaged/released only through this tool;
    release is refused while unresolved holds remain or the store
-   cannot be read.
+   cannot be read. Release ALSO requires handoff verification:
+   either the handoff record written by ``preflight --exec``
+   (launch command exited 0 under the fence) or an explicit
+   operator attestation (``--handoff-confirmed`` /
+   ``handoff_confirmed=True``). An empty queue alone does not
+   prove the handoff completed; without verification release
+   refuses (``handoff_not_verified``) and the fence stays up.
+   A consumed handoff record is removed so it cannot authorize
+   a later release.
 3. Every engage / release / preflight decision is appended as one
    JSON line to ``<sentinel>.log`` with operator attribution.
    Attribution is accountability, not proof.
@@ -41,8 +54,9 @@ was launched UNDER the engaged fence); exit 3 = refused, fence
 engaged, resolve the queue through recorded operator resolutions,
 then re-run preflight. After the handoff is confirmed (rollback
 binary up, old binary stopped) -- or if the rollback is aborted --
-run ``release``: it clears the fence only when the queue is
-verifiably empty and nothing is in flight. Rolling back by
+run ``release --handoff-confirmed``: it clears the fence only
+when the queue is verifiably empty, nothing is in flight, and
+the handoff is verified (record or operator attestation). Rolling back by
 launching the old binary any other way is unauthorized while holds
 exist -- this tool is the control, and the fence/sentinel keep the
 current binary paused in the meantime.
@@ -172,6 +186,70 @@ def pause_engaged(sentinel: str) -> bool:
     return bool(sentinel) and os.path.exists(sentinel)
 
 
+def confirm_fence_active(db_path: str,
+                         sentinel: Optional[str] = None) -> dict:
+    """Explicit read-back that the admission block is ACTIVE.
+
+    Both halves must verify independently: the fence row in the
+    store reads engaged=1, and the pause sentinel exists with a
+    parseable payload. Anything else -- missing store, missing
+    fence table, engaged=0, missing/corrupt sentinel -- is NOT
+    confirmed. An empty queue is not evidence the block is up.
+    """
+    sentinel = sentinel or default_sentinel(db_path)
+    state = fence_state(db_path)
+    fence_row = bool(state and state.get("fence_table")
+                     and state.get("engaged"))
+    sentinel_ok = False
+    if pause_engaged(sentinel):
+        try:
+            with open(sentinel, encoding="utf-8") as fh:
+                sentinel_ok = isinstance(json.load(fh), dict)
+        except (OSError, ValueError):
+            sentinel_ok = False
+    return {"confirmed": fence_row and sentinel_ok,
+            "fence_row_engaged": fence_row,
+            "sentinel_present": sentinel_ok, "fence": state}
+
+
+def default_handoff_record(sentinel: str) -> str:
+    return sentinel + ".handoff.json"
+
+
+def write_handoff_record(sentinel: str, record: dict) -> str:
+    path = default_handoff_record(sentinel)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, sort_keys=True)
+        fh.write("\n")
+    _append_log(sentinel, {"event": "handoff_recorded", **record})
+    return path
+
+
+def verify_handoff(db_path: str, sentinel: str,
+                   handoff_confirmed: bool = False) -> dict:
+    """Handoff-complete verification for release.
+
+    Verified only by (a) explicit operator attestation, or
+    (b) a handoff record from ``preflight --exec`` for THIS db
+    whose launch command exited 0. Missing/corrupt/mismatched/
+    failed records do not verify.
+    """
+    if handoff_confirmed:
+        return {"verified": True, "via": "operator_attestation"}
+    path = default_handoff_record(sentinel)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return {"verified": False, "via": None}
+    if isinstance(record, dict) and record.get("completed") is True \
+            and record.get("exit_code") == 0 \
+            and record.get("db_path") == db_path:
+        return {"verified": True, "via": "handoff_record",
+                "record": record}
+    return {"verified": False, "via": None}
+
+
 def engage_pause(db_path: str, operator: str, reason: str,
                  sentinel: Optional[str] = None) -> dict:
     sentinel = sentinel or default_sentinel(db_path)
@@ -184,12 +262,16 @@ def engage_pause(db_path: str, operator: str, reason: str,
         json.dump(payload, fh, sort_keys=True)
         fh.write("\n")
     _append_log(sentinel, {"event": "pause_engaged", **payload})
-    return {"paused": True, "sentinel": sentinel, "unresolved": count}
+    return {"paused": True, "sentinel": sentinel, "unresolved": count,
+            "fence_confirmed":
+                confirm_fence_active(db_path, sentinel)["confirmed"]}
 
 
 def release_pause(db_path: str, operator: str,
-                  sentinel: Optional[str] = None) -> dict:
-    """Release fence + sentinel only when verifiably empty.
+                  sentinel: Optional[str] = None,
+                  handoff_confirmed: bool = False) -> dict:
+    """Release fence + sentinel only when verifiably empty AND
+    the handoff is verified (record or operator attestation).
 
     The empty check and the fence clear happen in ONE write
     transaction, so an admission cannot slip between them: it
@@ -198,6 +280,20 @@ def release_pause(db_path: str, operator: str,
     leaves fence and sentinel engaged.
     """
     sentinel = sentinel or default_sentinel(db_path)
+    handoff = verify_handoff(db_path, sentinel, handoff_confirmed)
+    if not handoff["verified"]:
+        state = fence_state(db_path)
+        unresolved = None if state is None else (
+            state["pending"] + state["unknown"])
+        _append_log(sentinel, {"event": "pause_release_refused",
+                               "operator": operator,
+                               "reason": "handoff_not_verified",
+                               "unresolved": unresolved,
+                               "fence": state, "db_path": db_path})
+        return {"paused": pause_engaged(sentinel), "released": False,
+                "reason": "handoff_not_verified",
+                "sentinel": sentinel, "unresolved": unresolved,
+                "fence": state, "handoff": handoff}
     state = None
     cleared = False
     if db_path and os.path.exists(db_path):
@@ -236,15 +332,21 @@ def release_pause(db_path: str, operator: str,
                                "unresolved": unresolved,
                                "fence": state, "db_path": db_path})
         return {"paused": pause_engaged(sentinel), "released": False,
+                "reason": "queue_not_empty_or_store_unavailable",
                 "sentinel": sentinel, "unresolved": unresolved,
-                "fence": state}
+                "fence": state, "handoff": handoff}
     if pause_engaged(sentinel):
         os.remove(sentinel)
+    record_path = default_handoff_record(sentinel)
+    if os.path.exists(record_path):
+        os.remove(record_path)  # consumed: cannot re-authorize
     _append_log(sentinel, {"event": "pause_released",
                            "operator": operator, "unresolved": 0,
+                           "handoff_via": handoff["via"],
                            "db_path": db_path})
     return {"paused": False, "released": True,
-            "sentinel": sentinel, "unresolved": 0, "fence": state}
+            "sentinel": sentinel, "unresolved": 0, "fence": state,
+            "handoff": handoff}
 
 
 def preflight(db_path: str, operator: str,
@@ -266,6 +368,24 @@ def preflight(db_path: str, operator: str,
     engage_pause(db_path, operator,
                  "rollback preflight: admission fence engaged",
                  sentinel=sentinel)
+    confirmation = confirm_fence_active(db_path, sentinel)
+    if not confirmation["confirmed"]:
+        # The block could not be read back as active (store
+        # missing/unreadable, fence row not engaged, sentinel
+        # absent/corrupt): refuse. An empty queue proves neither
+        # the fence nor the launch safety.
+        state = confirmation["fence"]
+        reason = "store_unavailable" if state is None \
+            or not state.get("fence_table", False) \
+            else "fence_not_confirmed"
+        _append_log(sentinel, {"event": "rollback_refused",
+                               "operator": operator,
+                               "unresolved": None, "reason": reason,
+                               "fence_confirmation": confirmation,
+                               "db_path": db_path})
+        return {"authorized": False, "unresolved": None,
+                "reason": reason, "sentinel": sentinel,
+                "fence": state, "fence_confirmed": False}
     state = fence_state(db_path)
     if state is None or not state.get("fence_table", False):
         # engage_pause already tried the fence; if the store is
@@ -292,12 +412,28 @@ def preflight(db_path: str, operator: str,
             reason = "unresolved_holds"
             break
         if state["pending"] == 0 and state["in_flight"] == 0:
+            # Final explicit confirmation, immediately before
+            # authorizing launch: block read back ACTIVE.
+            confirmation = confirm_fence_active(db_path, sentinel)
+            if not confirmation["confirmed"]:
+                _append_log(sentinel,
+                            {"event": "rollback_refused",
+                             "operator": operator, "unresolved": 0,
+                             "reason": "fence_not_confirmed",
+                             "fence_confirmation": confirmation,
+                             "db_path": db_path})
+                return {"authorized": False, "unresolved": 0,
+                        "reason": "fence_not_confirmed",
+                        "sentinel": sentinel, "fence": state,
+                        "fence_confirmed": False}
             _append_log(sentinel, {"event": "rollback_authorized",
                                    "operator": operator,
                                    "unresolved": 0, "fence": state,
+                                   "fence_confirmed": True,
                                    "db_path": db_path})
             return {"authorized": True, "unresolved": 0,
-                    "sentinel": sentinel, "fence": state}
+                    "sentinel": sentinel, "fence": state,
+                    "fence_confirmed": True}
         if time.time() >= deadline:
             reason = "drain_timeout"
             break
@@ -318,7 +454,9 @@ def status(db_path: str, sentinel: Optional[str] = None) -> dict:
     return {"db_path": db_path, "sentinel": sentinel,
             "paused": pause_engaged(sentinel),
             "unresolved": unresolved_count(db_path),
-            "fence": fence_state(db_path)}
+            "fence": fence_state(db_path),
+            "fence_confirmed":
+                confirm_fence_active(db_path, sentinel)["confirmed"]}
 
 
 def main(argv=None) -> int:
@@ -332,6 +470,10 @@ def main(argv=None) -> int:
             p.add_argument("--operator", required=True)
         if name == "engage":
             p.add_argument("--reason", required=True)
+        if name == "release":
+            p.add_argument("--handoff-confirmed", action="store_true",
+                           help="operator attestation that the"
+                                " rollback handoff is complete")
         if name == "preflight":
             p.add_argument("--drain-timeout", type=float, default=30.0)
             p.add_argument("--exec", nargs=argparse.REMAINDER,
@@ -348,7 +490,8 @@ def main(argv=None) -> int:
                          sort_keys=True))
         return EXIT_AUTHORIZED
     if args.command == "release":
-        result = release_pause(args.db, args.operator, args.sentinel)
+        result = release_pause(args.db, args.operator, args.sentinel,
+                               handoff_confirmed=args.handoff_confirmed)
         print(json.dumps(result, sort_keys=True))
         return EXIT_AUTHORIZED if result["released"] else EXIT_REFUSED
     result = preflight(args.db, args.operator, args.sentinel,
@@ -357,7 +500,14 @@ def main(argv=None) -> int:
     if not result["authorized"]:
         return EXIT_REFUSED  # rollback command is never launched
     if args.exec:
-        return subprocess.run(args.exec).returncode
+        sentinel = args.sentinel or default_sentinel(args.db)
+        returncode = subprocess.run(args.exec).returncode
+        write_handoff_record(sentinel, {
+            "operator": args.operator, "db_path": args.db,
+            "command": args.exec, "exit_code": returncode,
+            "completed": returncode == 0, "at": time.time(),
+            "fence_confirmed_at_launch": result["fence_confirmed"]})
+        return returncode
     return EXIT_AUTHORIZED
 
 

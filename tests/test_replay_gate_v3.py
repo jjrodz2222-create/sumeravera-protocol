@@ -480,7 +480,7 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
     conn.close()
 
     # Release is refused while the hold is unresolved.
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is False
     assert os.path.exists(sentinel)
 
@@ -490,7 +490,7 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
                   "CONFIRM_NOT_EXECUTED", "handler-journal:abort-1",
                   "aborted before effect",
                   evidence=Evidence(affirmative_not_executed_record=True))
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is True
     assert not os.path.exists(sentinel)
     allowed = subprocess.run(cmd, capture_output=True, text=True)
@@ -547,7 +547,7 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     conn.close()
 
     # 3. Release only verifiably empty; then admissions flow again.
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is True
     assert store.fence_engaged() is False
     admitted = req(store, clock, nonce="fence-race-001", ts=time.time())
@@ -562,12 +562,12 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     assert refused["authorized"] is False
     assert refused["reason"] == "drain_timeout"
     assert refused["fence"]["in_flight"] == 1
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is False
     # New admissions are fenced while the in-flight one drains.
     assert store.begin_external_admission() is False
     store.end_external_admission()
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is True
 
     # 5. PENDING reservation drains the same way: preflight waits/
@@ -582,12 +582,12 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     assert refused2["reason"] == "drain_timeout"
     assert refused2["fence"]["pending"] == 1
     store.complete("client-a", "fence-pend-001", ok=True)
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is True
     ok2 = rollback_control.preflight(db, "operator-1",
                                      drain_timeout_seconds=1.0)
     assert ok2["authorized"] is True and store.fence_engaged() is True
-    assert rollback_control.release_pause(db, "operator-1")["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
         is True
 
     # 6. Concurrent admissions racing the fence: every admission
@@ -619,7 +619,94 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     state = rollback_control.fence_state(db)
     assert state["pending"] + state["unknown"] == \
         (store.unresolved_count() or 0)
-    rollback_control.release_pause(db, "operator-1")
+    rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)
+
+
+def test_rollback_fence_confirmation_and_handoff_verification(
+        tmp_path, monkeypatch):
+    """DI Dec 16: launch check must explicitly confirm the block
+    is active, and release must verify handoff complete before
+    lifting it. An empty queue alone proves neither."""
+    import rollback_control
+    clock = Clock(time.time())
+    store, _ = make_gate(tmp_path, clock=clock)
+    db = str(tmp_path / "gate.db")
+    sentinel = rollback_control.default_sentinel(db)
+
+    # 1. Empty queue + fence engaged: preflight authorizes only
+    # with explicit read-back confirmation of the active block.
+    ok = rollback_control.preflight(db, "operator-1",
+                                    drain_timeout_seconds=1.0)
+    assert ok["authorized"] is True
+    assert ok["fence_confirmed"] is True
+    conf = rollback_control.confirm_fence_active(db, sentinel)
+    assert conf["confirmed"] is True
+    assert conf["fence_row_engaged"] is True
+    assert conf["sentinel_present"] is True
+
+    # 2. Release without handoff verification refuses even though
+    # the queue is empty; fence and sentinel stay up.
+    refused = rollback_control.release_pause(db, "operator-1")
+    assert refused["released"] is False
+    assert refused["reason"] == "handoff_not_verified"
+    assert store.fence_engaged() is True
+    assert os.path.exists(sentinel)
+    # Operator attestation verifies the handoff; release succeeds.
+    attested = rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True)
+    assert attested["released"] is True
+    assert attested["handoff"]["via"] == "operator_attestation"
+    assert store.fence_engaged() is False
+
+    # 3. Empty queue but block NOT active (fence engage silently
+    # failed): preflight refuses fence_not_confirmed, never
+    # authorizes launch on emptiness alone.
+    monkeypatch.setattr(rollback_control, "engage_fence",
+                        lambda *a, **k: False)
+    unconfirmed = rollback_control.preflight(
+        db, "operator-1", drain_timeout_seconds=1.0)
+    assert unconfirmed["authorized"] is False
+    assert unconfirmed["reason"] == "fence_not_confirmed"
+    assert unconfirmed["fence_confirmed"] is False
+    monkeypatch.undo()
+    # Sentinel alone (no fence row engaged) does not confirm.
+    assert rollback_control.confirm_fence_active(
+        db, sentinel)["confirmed"] is False
+    assert rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True)["released"] is True
+
+    # 4. preflight --exec writes a handoff record on exit 0;
+    # release then verifies via the record, no attestation flag,
+    # and the record is consumed (cannot re-authorize later).
+    rc = rollback_control.main(
+        ["preflight", "--db", db, "--operator", "operator-1",
+         "--exec", sys.executable, "-c", "pass"])
+    assert rc == 0
+    record = rollback_control.default_handoff_record(sentinel)
+    assert os.path.exists(record)
+    via_record = rollback_control.release_pause(db, "operator-1")
+    assert via_record["released"] is True
+    assert via_record["handoff"]["via"] == "handoff_record"
+    assert not os.path.exists(record)
+    rollback_control.preflight(db, "operator-1",
+                               drain_timeout_seconds=1.0)
+    assert rollback_control.release_pause(db, "operator-1")[
+        "reason"] == "handoff_not_verified"
+    assert rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True)["released"] is True
+
+    # 5. Failed launch (exit != 0) records completed=False and
+    # does NOT verify the handoff for release.
+    rc = rollback_control.main(
+        ["preflight", "--db", db, "--operator", "operator-1",
+         "--exec", sys.executable, "-c", "raise SystemExit(7)"])
+    assert rc == 7
+    failed = rollback_control.release_pause(db, "operator-1")
+    assert failed["released"] is False
+    assert failed["reason"] == "handoff_not_verified"
+    assert store.fence_engaged() is True
+    assert rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True)["released"] is True
 
 
 # -- A5 / A6' / A10: resolution authority, evidence, audit ---------------

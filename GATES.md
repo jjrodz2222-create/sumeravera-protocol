@@ -245,10 +245,18 @@ and the binary handoff (a new PENDING insert checks the fence
 inside its own transaction; old-path admissions register
 in-flight atomically before authorizing). Otherwise (unresolved
 holds, drain timeout, missing/unreadable store) it refuses and
-never launches the command. Release clears fence+sentinel only
-when the queue is verifiably empty and nothing is in flight,
-checked and cleared in one transaction; every decision is logged
-with operator attribution.
+never launches the command. Launch authorization also requires
+explicit read-back confirmation that the block is ACTIVE (fence
+row engaged=1 AND sentinel present) immediately before
+authorizing -- an empty queue alone proves neither, and an
+unconfirmed fence refuses (`fence_not_confirmed`). Release
+clears fence+sentinel only when the queue is verifiably empty,
+nothing is in flight (checked and cleared in one transaction),
+AND the handoff is verified -- the handoff record written by
+`preflight --exec` on exit 0, or explicit operator attestation
+(`release --handoff-confirmed`); without verification release
+refuses (`handoff_not_verified`), and a consumed handoff record
+is removed. Every decision is logged with operator attribution.
 
 PENDING past its handler deadline becomes UNKNOWN: a tombstone
 retained past retention expiry until a recorded operator resolution
