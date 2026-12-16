@@ -510,6 +510,118 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
     assert "operator-1" in log
 
 
+
+def test_rollback_admission_fencing_race_closed(tmp_path):
+    """DI exact-head finding: preflight must fence admissions BEFORE
+    checking the queue and hold the fence through launch -- no
+    admission window between queue-empty check and binary launch,
+    in-flight admissions drain, release only verifiably empty."""
+    import rollback_control
+    clock = Clock(time.time())
+    store, _ = make_gate(tmp_path, clock=clock)
+    db = str(tmp_path / "gate.db")
+
+    # 1. Empty queue: preflight authorizes AND leaves fence engaged.
+    ok = rollback_control.preflight(db, "operator-1",
+                                    drain_timeout_seconds=1.0)
+    assert ok["authorized"] is True and ok["fence"]["engaged"] is True
+    assert store.fence_engaged() is True
+
+    # 2. Admission AFTER the fence (the old race window): held, no
+    # allocation, handler never runs -- v3 reserve and old path.
+    ran = []
+    now = time.time()
+    held = req(store, clock, nonce="fence-race-001", ts=now,
+               handler=lambda: ran.append(1))
+    assert held.decision is Decision.REJECT_DEPENDENCY, held
+    assert held.reason == "authorizations_paused_admission_fence"
+    assert held.instruction == "none" and ran == []
+    assert store.state_of("client-a", "fence-race-001") is None
+    gate1, conn = make_gate1(replay_gate=store)
+    old = gate1.route(PAYLOAD, old_sig("fence-race-002", now),
+                      "fence-race-002", now)
+    assert old["instruction"] == "none" and ledger_count(conn) == 0
+    assert old["reason"] in (
+        "authorizations_paused_rollback_control",
+        "authorizations_paused_admission_fence")
+    conn.close()
+
+    # 3. Release only verifiably empty; then admissions flow again.
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is True
+    assert store.fence_engaged() is False
+    admitted = req(store, clock, nonce="fence-race-001", ts=time.time())
+    assert admitted.decision is Decision.ADMITTED, admitted
+
+    # 4. In-flight old-path admission drains: preflight refuses on
+    # drain timeout while registered, fence stays engaged, and
+    # release is refused until it ends.
+    assert store.begin_external_admission() is True
+    refused = rollback_control.preflight(db, "operator-1",
+                                         drain_timeout_seconds=0.2)
+    assert refused["authorized"] is False
+    assert refused["reason"] == "drain_timeout"
+    assert refused["fence"]["in_flight"] == 1
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is False
+    # New admissions are fenced while the in-flight one drains.
+    assert store.begin_external_admission() is False
+    store.end_external_admission()
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is True
+
+    # 5. PENDING reservation drains the same way: preflight waits/
+    # refuses, never authorizes over it; completion + release, then
+    # preflight authorizes under the fence.
+    clock.t = time.time()
+    reserved = reserve(store, clock, nonce="fence-pend-001")
+    assert reserved.decision is Decision.RESERVED, reserved
+    refused2 = rollback_control.preflight(db, "operator-1",
+                                          drain_timeout_seconds=0.2)
+    assert refused2["authorized"] is False
+    assert refused2["reason"] == "drain_timeout"
+    assert refused2["fence"]["pending"] == 1
+    store.complete("client-a", "fence-pend-001", ok=True)
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is True
+    ok2 = rollback_control.preflight(db, "operator-1",
+                                     drain_timeout_seconds=1.0)
+    assert ok2["authorized"] is True and store.fence_engaged() is True
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is True
+
+    # 6. Concurrent admissions racing the fence: every admission
+    # either committed before the fence (counted) or was held by
+    # it -- none admitted after preflight authorized.
+    results = []
+    def admit_many(n):
+        for i in range(20):
+            r = req(store, clock, nonce=f"race-{n}-{i:04d}",
+                    ts=time.time())
+            results.append(r)
+    threads = [threading.Thread(target=admit_many, args=(n,))
+               for n in range(4)]
+    for th in threads:
+        th.start()
+    raced = rollback_control.preflight(db, "operator-1",
+                                        drain_timeout_seconds=5.0)
+    for th in threads:
+        th.join()
+    if raced["authorized"]:
+        # Fence held from authorization on: a fresh admission now
+        # must be held, proving no post-authorization window.
+        after = req(store, clock, nonce="race-after-001",
+                    ts=time.time())
+        assert after.decision is Decision.REJECT_DEPENDENCY, after
+        assert store.state_of("client-a", "race-after-001") is None
+    # Whatever admitted did so as durable records; unresolved is
+    # exactly the PENDING/UNKNOWN the fence accounting reports.
+    state = rollback_control.fence_state(db)
+    assert state["pending"] + state["unknown"] == \
+        (store.unresolved_count() or 0)
+    rollback_control.release_pause(db, "operator-1")
+
+
 # -- A5 / A6' / A10: resolution authority, evidence, audit ---------------
 
 def test_a5_resolution_authority(tmp_path):

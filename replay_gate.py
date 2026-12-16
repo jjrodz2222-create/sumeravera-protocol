@@ -48,6 +48,14 @@ Invariants
   SQLite triggers; supersede-only, never edited/deleted).
   Attribution is accountability, not proof of outcome.
 * Any storage failure fails closed (REJECT_DEPENDENCY / UNKNOWN).
+* Admission fence (rollback handoff): ``replay_admission_fence``
+  is engaged by rollback_control BEFORE it checks the queue.
+  A new PENDING insert checks the fence inside its BEGIN IMMEDIATE
+  transaction, and old-path admissions register in-flight in the
+  same store before authorizing, so an admission either lands
+  before the fence (counted PENDING / in-flight, rollback waits or
+  refuses) or after it (held, no allocation). No window between
+  queue-empty check and binary launch.
 
 Limits (stated, not hidden): at-most-once handler execution, not
 exactly-once; single-process quota/cap counting (UNIQUE still
@@ -294,6 +302,15 @@ class ReplayGate:
                 " BEFORE DELETE ON replay_resolutions"
                 " BEGIN SELECT RAISE(ABORT, 'resolutions are append-only');"
                 " END")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS replay_admission_fence ("
+                " id INTEGER PRIMARY KEY CHECK(id=1),"
+                " engaged INTEGER NOT NULL DEFAULT 0,"
+                " in_flight INTEGER NOT NULL DEFAULT 0,"
+                " operator TEXT, reason TEXT, engaged_at REAL)")
+            conn.execute(
+                "INSERT OR IGNORE INTO replay_admission_fence"
+                " (id, engaged, in_flight) VALUES (1, 0, 0)")
             self._conn = conn
             self._available = True
         except sqlite3.Error:
@@ -326,6 +343,63 @@ class ReplayGate:
             "SELECT payload_hash, payment_id, state, receipt_json, reason"
             " FROM replay_records WHERE client_id=? AND nonce=?",
             (client_id, nonce)).fetchone()
+
+    def _fence_engaged_locked(self) -> bool:
+        # Missing fence row/table = cannot prove admissions are
+        # open; fail closed as engaged.
+        try:
+            row = self._conn.execute(
+                "SELECT engaged FROM replay_admission_fence"
+                " WHERE id=1").fetchone()
+        except sqlite3.Error:
+            return True
+        return row is None or bool(row[0])
+
+    def fence_engaged(self) -> bool:
+        with self._lock:
+            if not self._available or self._conn is None:
+                return True
+            return self._fence_engaged_locked()
+
+    def begin_external_admission(self) -> bool:
+        """Old-path admission registration, BEFORE authorizing.
+
+        Atomically (BEGIN IMMEDIATE, same store the fence lives in):
+        if the fence is engaged, refuse; else count this admission
+        in-flight so rollback preflight drains it instead of
+        observing an empty queue mid-authorization. Caller MUST
+        pair with end_external_admission() in a finally block.
+        """
+        with self._lock:
+            if not self._available or self._conn is None:
+                return False
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if self._fence_engaged_locked():
+                        self._conn.execute("ROLLBACK")
+                        return False
+                    self._conn.execute(
+                        "UPDATE replay_admission_fence"
+                        " SET in_flight=in_flight+1 WHERE id=1")
+                    self._conn.execute("COMMIT")
+                    return True
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+            except sqlite3.Error:
+                return False
+
+    def end_external_admission(self) -> None:
+        with self._lock:
+            if not self._available or self._conn is None:
+                return
+            try:
+                self._conn.execute(
+                    "UPDATE replay_admission_fence"
+                    " SET in_flight=MAX(in_flight-1,0) WHERE id=1")
+            except sqlite3.Error:
+                pass  # a stuck count only delays rollback (fail closed)
 
     def _counts_locked(self, now: float, client_id: str):
         unresolved = self._conn.execute(
@@ -453,6 +527,19 @@ class ReplayGate:
                 self._fault_hook("before_pending_commit")
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
+                    # Admission fence, checked inside the insert
+                    # transaction: rollback_control engages the
+                    # fence in its own write transaction before
+                    # counting the queue, so this insert either
+                    # commits first (PENDING counted, rollback
+                    # refuses/drains) or sees the fence (held, no
+                    # allocation). No check-then-launch window.
+                    if self._fence_engaged_locked():
+                        self._conn.execute("ROLLBACK")
+                        return Result(
+                            Decision.REJECT_DEPENDENCY, STATE_UNKNOWN,
+                            reason="authorizations_paused_admission_fence")
+
                     self._conn.execute(
                         "INSERT INTO replay_records VALUES"
                         " (?,?,?,?,'PENDING',?,?,?,?,NULL,NULL)",
@@ -612,6 +699,10 @@ class ReplayGate:
                               reason="dependency")
             try:
                 self._purge_locked(now)
+                if self._fence_engaged_locked():
+                    return Result(
+                        Decision.REJECT_DEPENDENCY, STATE_UNKNOWN,
+                        reason="authorizations_paused_admission_fence")
                 return self._capacity_block_locked(now, client_id)
             except sqlite3.Error:
                 return Result(Decision.REJECT_DEPENDENCY,

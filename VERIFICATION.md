@@ -17,7 +17,7 @@
 
 ## Replay gate v3 verification (2026-12-16, review branch)
 
-`tests/test_replay_gate_v3.py` (21 tests, both repos) asserts
+`tests/test_replay_gate_v3.py` (22 tests, both repos) asserts
 acceptance A1–A13 with A3'/A4'/A6' revised: kill-between-commits
 subprocess (SIGKILL before PENDING / after PENDING / after handler),
 UNKNOWN surviving retention expiry + restart, only recorded
@@ -26,7 +26,9 @@ UNKNOWN, simulated non-enforcing binary pausing all authorizations,
 actual-rollback preflight (`rollback_control.py`) refusing to
 launch a legacy binary while UNKNOWN is unresolved and
 engaging the authorization-pause sentinel enforced in every
-mode, mixed-evidence A6 (unavailable required source +
+mode, admission fencing (fence engaged before queue check, held
+through launch, in-flight/PENDING drain, release only
+verifiably empty), mixed-evidence A6 (unavailable required source +
 disposition claim = UNKNOWN),
 resolution allowlist/evidence-ref enforcement, evidence-state
 matrix (absence = UNKNOWN), tombstone and reserved-unresolved

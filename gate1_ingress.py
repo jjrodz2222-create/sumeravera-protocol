@@ -397,6 +397,27 @@ class Gate1:
                     "REBALANCING", 202, "HELD_FOR_REVIEW", block.reason,
                     nonce, client, payment_id=payment_id, verdict="REVIEW")
 
+        # Admission fence (rollback handoff): register in-flight in
+        # the hold store BEFORE authorizing, atomically against the
+        # fence. If rollback_control has engaged the fence, hold;
+        # if we register first, preflight drains us (in_flight>0)
+        # instead of observing an empty queue mid-authorization.
+        if store is not None and not store.begin_external_admission():
+            return self._decision(
+                "REBALANCING", 202, "HELD_FOR_REVIEW",
+                "authorizations_paused_admission_fence", nonce, client,
+                payment_id=payment_id, verdict="REVIEW",
+                replay_state="UNKNOWN")
+        try:
+            return self._route_old_authorize(
+                payload, signature, nonce, timestamp, client,
+                payment_id, store)
+        finally:
+            if store is not None:
+                store.end_external_admission()
+
+    def _route_old_authorize(self, payload, signature, nonce,
+                             timestamp, client, payment_id, store):
         if not self.guardian.verify_edge_ingress(
                 payload, signature, nonce, timestamp):
             return self._decision(

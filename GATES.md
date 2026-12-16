@@ -232,14 +232,23 @@ unchanged. A simulated non-enforcing rollback binary
 (`SUMERAVERA_REPLAY_SIMULATE_NON_ENFORCING_BINARY=1`) pauses all new
 authorizations while any PENDING/UNKNOWN is unresolved — but that
 simulation is new code, not rollback evidence. Actual rollback is
-gated independently by `rollback_control.py preflight`: it reads
-the hold store directly and authorizes launching the rollback
-binary (`--exec`) only when zero PENDING/UNKNOWN are unresolved;
-otherwise (including a missing/unreadable store) it refuses,
-never launches the command, and engages an authorization-pause
-sentinel that Gate 1 checks in every mode before any
-authorization. Release is refused until the queue is verifiably
-empty; every decision is logged with operator attribution.
+gated independently by `rollback_control.py preflight` with
+admission fencing: it FIRST engages the fence (pause sentinel
+Gate 1 checks in every mode, plus the `replay_admission_fence`
+row in the hold store, in a write transaction), then drains
+in-flight admissions (old-path in-flight registrations, PENDING
+reservations) up to a bounded timeout, and authorizes launching
+the rollback binary (`--exec`) only at zero PENDING/UNKNOWN and
+zero in-flight -- with the fence STILL engaged through the
+launch, so no admission can slip between the queue-empty check
+and the binary handoff (a new PENDING insert checks the fence
+inside its own transaction; old-path admissions register
+in-flight atomically before authorizing). Otherwise (unresolved
+holds, drain timeout, missing/unreadable store) it refuses and
+never launches the command. Release clears fence+sentinel only
+when the queue is verifiably empty and nothing is in flight,
+checked and cleared in one transaction; every decision is logged
+with operator attribution.
 
 PENDING past its handler deadline becomes UNKNOWN: a tombstone
 retained past retention expiry until a recorded operator resolution
