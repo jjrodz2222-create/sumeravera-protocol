@@ -256,7 +256,15 @@ AND the handoff is verified -- the handoff record written by
 `preflight --exec` on exit 0, or explicit operator attestation
 (`release --handoff-confirmed`); without verification release
 refuses (`handoff_not_verified`), and a consumed handoff record
-is removed. Handoff ownership is exclusive: preflight claims the
+is removed.  Serialized lifecycle (DI Dec 16): idle -> claimed -> launching
+-> launched/failed, transitions atomic in the store. Release and
+duplicate preflight/launch are refused during 'launching' even for
+the token holder; token is not printed before subprocess launch.
+A crash leaving 'launching' persisted blocks release until
+`recover --outcome-confirmed` with the token attests the outcome
+known (lifecycle -> failed, fence stays engaged), then verified
+release may proceed.
+Handoff ownership is exclusive: preflight claims the
 fence with a one-time token (only its SHA-256 hash is stored);
 release while owned requires that token (`release
 --handoff-token`, printed by preflight) or the post-launch

@@ -129,6 +129,10 @@ def _fence_conn(db_path: str):
     if "owner_token_hash" not in cols:
         conn.execute("ALTER TABLE replay_admission_fence"
                      " ADD COLUMN owner_token_hash TEXT")
+    if "lifecycle" not in cols:
+        conn.execute("ALTER TABLE replay_admission_fence"
+                     " ADD COLUMN lifecycle TEXT NOT NULL"
+                     " DEFAULT 'idle'")
     return conn
 
 
@@ -163,19 +167,24 @@ def engage_fence(db_path: str, operator: str, reason: str,
                 cur = conn.execute(
                     "UPDATE replay_admission_fence SET engaged=1,"
                     " operator=?, reason=?, engaged_at=?,"
-                    " owner_token_hash=?"
+                    " owner_token_hash=?, lifecycle='claimed'"
                     " WHERE id=1 AND (owner_token_hash IS NULL"
-                    " OR owner_token_hash=?)",
+                    " OR owner_token_hash=?)"
+                    " AND lifecycle IN ('idle','claimed')",
                     (operator, reason, time.time(),
                      _token_hash(token), _token_hash(token)))
                 if cur.rowcount != 1:
                     conn.execute("ROLLBACK")
                     return False
             else:
-                conn.execute(
+                cur = conn.execute(
                     "UPDATE replay_admission_fence SET engaged=1,"
-                    " operator=?, reason=?, engaged_at=? WHERE id=1",
+                    " operator=?, reason=?, engaged_at=? WHERE id=1"
+                    " AND lifecycle IN ('idle','claimed')",
                     (operator, reason, time.time()))
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    return False
             conn.execute("COMMIT")
             return True
         finally:
@@ -198,7 +207,7 @@ def fence_state(db_path: str) -> Optional[dict]:
                 " GROUP BY state").fetchall())
             try:
                 row = conn.execute(
-                    "SELECT engaged, in_flight, owner_token_hash"
+                    "SELECT engaged, in_flight, owner_token_hash, lifecycle"
                     " FROM replay_admission_fence WHERE id=1").fetchone()
             except sqlite3.Error:
                 try:
@@ -206,7 +215,7 @@ def fence_state(db_path: str) -> Optional[dict]:
                         "SELECT engaged, in_flight"
                         " FROM replay_admission_fence"
                         " WHERE id=1").fetchone()
-                    row = None if row is None else (row[0], row[1], None)
+                    row = None if row is None else (row[0], row[1], None, "idle")
                 except sqlite3.Error:
                     row = None  # pre-fence store: not proven fenced
             if row is None:
@@ -214,13 +223,15 @@ def fence_state(db_path: str) -> Optional[dict]:
                         "pending": counts.get("PENDING", 0),
                         "unknown": counts.get("UNKNOWN", 0),
                         "fence_table": False, "owned": False,
-                        "owner_token_hash": None}
+                        "owner_token_hash": None,
+                        "lifecycle": "idle"}
             return {"engaged": bool(row[0]), "in_flight": int(row[1]),
                     "pending": counts.get("PENDING", 0),
                     "unknown": counts.get("UNKNOWN", 0),
                     "fence_table": True,
                     "owned": row[2] is not None,
-                    "owner_token_hash": row[2]}
+                    "owner_token_hash": row[2],
+                    "lifecycle": row[3] if len(row) > 3 else "idle"}
         finally:
             conn.close()
     except sqlite3.Error:
@@ -404,14 +415,20 @@ def release_pause(db_path: str, operator: str,
                     " WHERE state IN ('PENDING','UNKNOWN')"
                     " GROUP BY state").fetchall())
                 row = conn.execute(
-                    "SELECT engaged, in_flight, owner_token_hash"
+                    "SELECT engaged, in_flight, owner_token_hash, lifecycle"
                     " FROM replay_admission_fence WHERE id=1").fetchone()
                 state = {"engaged": bool(row[0]),
                          "in_flight": int(row[1]),
                          "pending": counts.get("PENDING", 0),
                          "unknown": counts.get("UNKNOWN", 0),
                          "owned": row[2] is not None,
-                         "owner_token_hash": row[2]}
+                         "owner_token_hash": row[2],
+                         "lifecycle": row[3]}
+                if row[3] == "launching":
+                    conn.execute("ROLLBACK")
+                    unresolved = state["pending"] + state["unknown"]
+                    _append_log(sentinel, {"event": "pause_release_refused", "operator": operator, "reason": "handoff_in_progress", "unresolved": unresolved, "fence": state, "db_path": db_path})
+                    return {"paused": True, "released": False, "reason": "handoff_in_progress", "sentinel": sentinel, "unresolved": unresolved, "fence": state, "handoff": handoff}
                 presented = _token_hash(handoff_token) \
                     or handoff.get("owner_token_hash")
                 if row[2] is not None and presented != row[2]:
@@ -434,7 +451,7 @@ def release_pause(db_path: str, operator: str,
                         and state["in_flight"] == 0:
                     conn.execute(
                         "UPDATE replay_admission_fence SET engaged=0,"
-                        " owner_token_hash=NULL,"
+                        " owner_token_hash=NULL, lifecycle='idle',"
                         " operator=?, reason='released', engaged_at=?"
                         " WHERE id=1", (operator, time.time()))
                     cleared = True
@@ -611,6 +628,55 @@ def preflight(db_path: str, operator: str,
             "handoff_token": token}
 
 
+def _transition(db_path, token, frm, to):
+    if not db_path or not os.path.exists(db_path) or not token:
+        return False
+    try:
+        conn = _fence_conn(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE replay_admission_fence SET lifecycle=?"
+                " WHERE id=1 AND engaged=1 AND lifecycle=?"
+                " AND owner_token_hash=?",
+                (to, frm, _token_hash(token)))
+            ok = cur.rowcount == 1
+            conn.execute("COMMIT" if ok else "ROLLBACK")
+            return ok
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def begin_launch(db_path: str, token: str) -> bool:
+    """claimed -> launching, exactly once, even for token holder."""
+    return _transition(db_path, token, "claimed", "launching")
+
+
+def finish_launch(db_path: str, token: str, exit_code: int) -> bool:
+    """launching -> launched/failed terminal state."""
+    return _transition(db_path, token, "launching",
+                       "launched" if exit_code == 0 else "failed")
+
+
+def recover_launch(db_path: str, operator: str, token: str,
+                   sentinel: Optional[str] = None,
+                   outcome_confirmed: bool = False) -> dict:
+    """Crash recovery: a persisted 'launching' state (process died
+    mid-launch) blocks release/duplicate launch indefinitely
+    until an operator with the token explicitly attests the
+    launch outcome is known; then lifecycle -> 'failed' (fence
+    stays engaged) and normal verified release may proceed."""
+    sentinel = sentinel or default_sentinel(db_path)
+    if not outcome_confirmed:
+        return {"recovered": False, "reason": "outcome_not_confirmed"}
+    ok = _transition(db_path, token, "launching", "failed")
+    _append_log(sentinel, {"event": "launch_recovered" if ok else "launch_recovery_refused", "operator": operator, "db_path": db_path})
+    return {"recovered": ok,
+            "reason": None if ok else "not_launching_or_token_mismatch"}
+
+
 def status(db_path: str, sentinel: Optional[str] = None) -> dict:
     sentinel = sentinel or default_sentinel(db_path)
     return {"db_path": db_path, "sentinel": sentinel,
@@ -624,7 +690,7 @@ def status(db_path: str, sentinel: Optional[str] = None) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("status", "engage", "release", "preflight"):
+    for name in ("status", "engage", "release", "preflight", "recover"):
         p = sub.add_parser(name)
         p.add_argument("--db", required=True)
         p.add_argument("--sentinel", default=None)
@@ -639,6 +705,9 @@ def main(argv=None) -> int:
             p.add_argument("--handoff-token", default=None,
                            help="handoff token printed by preflight;"
                                 " required to release an owned fence")
+        if name == "recover":
+            p.add_argument("--handoff-token", required=True)
+            p.add_argument("--outcome-confirmed", action="store_true")
         if name == "preflight":
             p.add_argument("--drain-timeout", type=float, default=30.0)
             p.add_argument("--handoff-token", default=None,
@@ -665,12 +734,18 @@ def main(argv=None) -> int:
                                handoff_token=args.handoff_token)
         print(json.dumps(result, sort_keys=True))
         return EXIT_AUTHORIZED if result["released"] else EXIT_REFUSED
+    if args.command == "recover":
+        result = recover_launch(args.db, args.operator, args.handoff_token, args.sentinel, outcome_confirmed=args.outcome_confirmed)
+        print(json.dumps(result, sort_keys=True))
+        return EXIT_AUTHORIZED if result["recovered"] else EXIT_REFUSED
     result = preflight(args.db, args.operator, args.sentinel,
                        drain_timeout_seconds=args.drain_timeout,
                        handoff_token=args.handoff_token)
-    print(json.dumps(result, sort_keys=True))
     if not result["authorized"]:
+        print(json.dumps(result, sort_keys=True))
         return EXIT_REFUSED  # rollback command is never launched
+    if not args.exec:
+        print(json.dumps(result, sort_keys=True))
     if args.exec:
         sentinel = args.sentinel or default_sentinel(args.db)
         # Serialized launch check: fence read back ACTIVE and
@@ -679,7 +754,7 @@ def main(argv=None) -> int:
         # its own transaction, so ownership here is exclusive.
         confirmation = confirm_fence_active(
             args.db, sentinel, token=result["handoff_token"])
-        if not confirmation["confirmed"]:
+        if not confirmation["confirmed"] or not begin_launch(args.db, result["handoff_token"]):
             _append_log(sentinel,
                         {"event": "rollback_refused",
                          "operator": args.operator,
@@ -688,6 +763,8 @@ def main(argv=None) -> int:
                          "db_path": args.db})
             return EXIT_REFUSED
         returncode = subprocess.run(args.exec).returncode
+        finish_launch(args.db, result["handoff_token"], returncode)
+        print(json.dumps({k: v for k, v in result.items() if k != "handoff_token"}, sort_keys=True))
         write_handoff_record(sentinel, {
             "operator": args.operator, "db_path": args.db,
             "command": args.exec, "exit_code": returncode,

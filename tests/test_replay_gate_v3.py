@@ -1134,3 +1134,38 @@ def test_v3_ingress_auth_and_identity_burn(tmp_path, monkeypatch):
     ok = gate1.route(PAYLOAD, sig, "v3nonce-000001", ts)
     assert ok["tier"] == "STABLE" and ledger_count(conn) == 1
     conn.close()
+
+def test_rollback_serialized_lifecycle_and_crash_recovery(tmp_path):
+    """DI Dec 16: credential checks are not a lifecycle. Same-token
+    release/duplicate launch during active handoff refused;
+    crash in launching blocks until attested recovery."""
+    import rollback_control as rc
+    clock = Clock(time.time())
+    store, _ = make_gate(tmp_path, clock=clock)
+    db = str(tmp_path / "gate.db")
+    ok = rc.preflight(db, "op", drain_timeout_seconds=1.0)
+    assert ok["authorized"] is True
+    tok = ok["handoff_token"]
+    assert rc.fence_state(db)["lifecycle"] == "claimed"
+    # Launch begins exactly once; duplicate same-token refused.
+    assert rc.begin_launch(db, tok) is True
+    assert rc.begin_launch(db, tok) is False
+    # Same-token release + attestation during launch refused.
+    r = rc.release_pause(db, "op", handoff_confirmed=True, handoff_token=tok)
+    assert r["released"] is False and r["reason"] == "handoff_in_progress"
+    # Same-token preflight during launch refused.
+    dup = rc.preflight(db, "op", drain_timeout_seconds=0.1, handoff_token=tok)
+    assert dup["authorized"] is False
+    # Crash recovery: launching persists; unattested recovery refused.
+    assert rc.recover_launch(db, "op", tok)["recovered"] is False
+    assert rc.release_pause(db, "op", handoff_confirmed=True, handoff_token=tok)["released"] is False
+    assert rc.recover_launch(db, "op", tok, outcome_confirmed=True)["recovered"] is True
+    assert rc.fence_state(db)["lifecycle"] == "failed"
+    assert rc.release_pause(db, "op", handoff_confirmed=True, handoff_token=tok)["released"] is True
+    # Normal terminal path: claimed->launching->launched->release.
+    ok2 = rc.preflight(db, "op", drain_timeout_seconds=1.0)
+    tok2 = ok2["handoff_token"]
+    assert rc.begin_launch(db, tok2) is True
+    assert rc.finish_launch(db, tok2, 0) is True
+    assert rc.finish_launch(db, tok2, 0) is False
+    assert rc.release_pause(db, "op", handoff_confirmed=True, handoff_token=tok2)["released"] is True

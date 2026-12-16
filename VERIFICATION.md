@@ -17,7 +17,7 @@
 
 ## Replay gate v3 verification (2026-12-16, review branch)
 
-`tests/test_replay_gate_v3.py` (24 tests, both repos) asserts
+`tests/test_replay_gate_v3.py` (25 tests, both repos) asserts
 acceptance A1–A13 with A3'/A4'/A6' revised: kill-between-commits
 subprocess (SIGKILL before PENDING / after PENDING / after handler),
 UNKNOWN surviving retention expiry + restart, only recorded
