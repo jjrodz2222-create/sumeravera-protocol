@@ -230,7 +230,16 @@ hold store is present (injected gate or existing
 `SUMERAVERA_REPLAY_GATE_DB` file); with no store, old behavior is
 unchanged. A simulated non-enforcing rollback binary
 (`SUMERAVERA_REPLAY_SIMULATE_NON_ENFORCING_BINARY=1`) pauses all new
-authorizations while any PENDING/UNKNOWN is unresolved.
+authorizations while any PENDING/UNKNOWN is unresolved — but that
+simulation is new code, not rollback evidence. Actual rollback is
+gated independently by `rollback_control.py preflight`: it reads
+the hold store directly and authorizes launching the rollback
+binary (`--exec`) only when zero PENDING/UNKNOWN are unresolved;
+otherwise (including a missing/unreadable store) it refuses,
+never launches the command, and engages an authorization-pause
+sentinel that Gate 1 checks in every mode before any
+authorization. Release is refused until the queue is verifiably
+empty; every decision is logged with operator attribution.
 
 PENDING past its handler deadline becomes UNKNOWN: a tombstone
 retained past retention expiry until a recorded operator resolution
@@ -240,7 +249,10 @@ hold. Evidence states are `COMMITTED_LOCAL` (ledger row; local only),
 (affirmative evidence only — aborted-before-effect record or FINAL
 processor attestation of no such payment_id), and `UNKNOWN`; absent,
 unavailable, or conflicting evidence is UNKNOWN, never
-non-execution. Resolution requires an allowlisted operator (no
+non-execution — including mixed evidence: a required source marked
+unavailable alongside any disposition claim (ledger, receipt,
+affirmative record, final attestation) stays UNKNOWN, enforced by
+the classifier itself. Resolution requires an allowlisted operator (no
 client self-resolution), a mandatory evidence reference and reason,
 and evidence classifying to the claimed state; it is append-only
 (supersede-only). Retries in either mode are receipt-only/held,

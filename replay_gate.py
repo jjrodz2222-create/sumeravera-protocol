@@ -151,13 +151,22 @@ class Evidence:
 
 
 def classify_evidence(evidence: Optional[Evidence]) -> str:
-    """Classify evidence into an evidence state (amendment v3 §1).
+    """Classify evidence into an evidence state (amendment v3 §1,
+    A6 mixed-evidence tightening 2026-12-16).
 
-    Absent / unavailable / conflicting -> UNKNOWN. A ledger row alone
-    is COMMITTED_LOCAL only, never downstream execution. NOT_EXECUTED
-    requires affirmative evidence and no positive execution record.
+    Absent / unavailable / conflicting -> UNKNOWN. In particular a
+    required source marked unavailable (``evidence_unavailable``)
+    alongside ANY disposition claim -- ledger row, processor
+    receipt, affirmative not-executed record, or final attestation
+    -- stays UNKNOWN: a claim whose required source could not be
+    checked is not evidence for that disposition, and the
+    unavailability flag is enforced here in the classifier, not
+    left to callers. A ledger row alone is COMMITTED_LOCAL only,
+    never downstream execution. NOT_EXECUTED requires affirmative
+    evidence and no positive execution record.
     """
-    if evidence is None or evidence.conflicting:
+    if evidence is None or evidence.conflicting \
+            or evidence.evidence_unavailable:
         return STATE_UNKNOWN
     affirmative_not = (
         evidence.affirmative_not_executed_record

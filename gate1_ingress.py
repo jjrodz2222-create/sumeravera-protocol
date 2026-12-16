@@ -74,6 +74,16 @@ With no hold store present, flag-off behavior is unchanged.
 constructor flag) simulates a rollback binary that cannot enforce
 the shared hold: while any PENDING/UNKNOWN is unresolved, ALL new
 authorizations pause; they resume only when the queue is empty.
+That simulation is new code, so it is not rollback evidence by
+itself: actual rollback is gated independently by
+``rollback_control.py preflight``, which refuses to launch the
+rollback binary while holds are unresolved (or the store is
+unreadable) and engages an authorization-pause sentinel
+(``SUMERAVERA_AUTHORIZATION_PAUSE_FILE``, else
+``<SUMERAVERA_REPLAY_GATE_DB>.authorizations-paused``, else derived
+from an injected gate's db_path). This module checks that sentinel
+in EVERY mode before any authorization; release happens only
+through rollback_control once the queue is verifiably empty.
 Env construction of the v3 gate also reads
 ``SUMERAVERA_REPLAY_CLIENT_KEYS_JSON`` ({"client": "key" or
 "hex:<hex>"}) and ``SUMERAVERA_REPLAY_OPERATORS`` (comma-separated
@@ -310,6 +320,25 @@ class Gate1:
         client = client_id or self.replay_client_id
         v3 = _env_flag("SUMERAVERA_REPLAY_GATE_V3")
         store = self._hold_store(create=v3)
+
+        # Independent rollback-control pause (rollback_control.py):
+        # checked in every mode, before any authorization, whether
+        # or not the v3 flag / simulation switch is set. The
+        # sentinel is engaged/released only by that tool.
+        pause_file = os.environ.get("SUMERAVERA_AUTHORIZATION_PAUSE_FILE")
+        if not pause_file:
+            db_path = os.environ.get("SUMERAVERA_REPLAY_GATE_DB")
+            if not db_path and store is not None:
+                db_path = getattr(getattr(store, "config", None),
+                                  "db_path", None)
+            if db_path:
+                pause_file = db_path + ".authorizations-paused"
+        if pause_file and os.path.exists(pause_file):
+            return self._decision(
+                "REBALANCING", 202, "HELD_FOR_REVIEW",
+                "authorizations_paused_rollback_control", nonce, client,
+                payment_id=payment_id, verdict="REVIEW",
+                replay_state="UNKNOWN")
 
         # A4': a binary that cannot enforce the shared durable hold
         # pauses ALL new authorizations until every unresolved

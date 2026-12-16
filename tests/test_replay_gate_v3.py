@@ -56,7 +56,8 @@ def _clean_replay_env(monkeypatch):
     for name in ("SUMERAVERA_REPLAY_GATE_V3", "SUMERAVERA_REPLAY_GATE_DB",
                  "SUMERAVERA_REPLAY_SIMULATE_NON_ENFORCING_BINARY",
                  "SUMERAVERA_REPLAY_CLIENT_KEYS_JSON",
-                 "SUMERAVERA_REPLAY_OPERATORS"):
+                 "SUMERAVERA_REPLAY_OPERATORS",
+                 "SUMERAVERA_AUTHORIZATION_PAUSE_FILE"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -435,6 +436,80 @@ def test_a4_non_enforcing_binary_pauses_until_queue_empty(tmp_path,
     conn2.close()
 
 
+def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
+    """Actual rollback, not a new-code mode: a legacy binary stub
+    that knows nothing of the hold store and would authorize/write
+    its marker unconditionally. rollback_control preflight is the
+    independent control that gates launching it."""
+    import rollback_control
+    clock = Clock(time.time())
+    store, _ = make_gate(tmp_path, clock=clock)
+    make_unknown(store, clock, "unknown-000001")
+    db = str(tmp_path / "gate.db")
+    marker = tmp_path / "legacy-authorized.marker"
+    legacy = tmp_path / "legacy_binary.py"
+    legacy.write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[1]).write_text('authorized')\n")
+    cmd = [sys.executable, str(ROOT + "/rollback_control.py"),
+           "preflight", "--db", db, "--operator", "operator-1",
+           "--exec", sys.executable, str(legacy), str(marker)]
+
+    # Unresolved UNKNOWN: preflight refuses, legacy never launches,
+    # pause sentinel engaged.
+    refused = subprocess.run(cmd, capture_output=True, text=True)
+    assert refused.returncode == rollback_control.EXIT_REFUSED, refused
+    assert not marker.exists()
+    sentinel = rollback_control.default_sentinel(db)
+    assert os.path.exists(sentinel)
+
+    # The sentinel pauses the CURRENT binary in every mode: flag
+    # off (old path) and v3 on, no simulation switch involved.
+    gate1, conn = make_gate1(replay_gate=store)
+    now = time.time()
+    paused = gate1.route(PAYLOAD, old_sig("unrelated-0001", now),
+                         "unrelated-0001", now)
+    assert paused["reason"] == "authorizations_paused_rollback_control"
+    assert paused["instruction"] == "none" and ledger_count(conn) == 0
+    monkeypatch.setenv("SUMERAVERA_REPLAY_GATE_V3", "1")
+    v3_sig = sign(KEY_A, "client-a", "unrelated-0002", now, PAYLOAD).hex()
+    paused_v3 = gate1.route(PAYLOAD, v3_sig, "unrelated-0002", now)
+    assert paused_v3["reason"] == "authorizations_paused_rollback_control"
+    assert ledger_count(conn) == 0
+    monkeypatch.delenv("SUMERAVERA_REPLAY_GATE_V3")
+    conn.close()
+
+    # Release is refused while the hold is unresolved.
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is False
+    assert os.path.exists(sentinel)
+
+    # Resolve the queue; release succeeds; preflight now authorizes
+    # and the legacy binary actually launches.
+    store.resolve("client-a", "unknown-000001", "operator-1",
+                  "CONFIRM_NOT_EXECUTED", "handler-journal:abort-1",
+                  "aborted before effect",
+                  evidence=Evidence(affirmative_not_executed_record=True))
+    assert rollback_control.release_pause(db, "operator-1")["released"] \
+        is True
+    assert not os.path.exists(sentinel)
+    allowed = subprocess.run(cmd, capture_output=True, text=True)
+    assert allowed.returncode == 0, allowed
+    assert marker.read_text() == "authorized"
+
+    # Missing/corrupt store fails closed: refused, pause engaged.
+    missing = rollback_control.preflight(
+        str(tmp_path / "nope.db"), "operator-1")
+    assert missing["authorized"] is False
+    assert missing["reason"] == "store_unavailable"
+    assert os.path.exists(str(tmp_path / "nope.db")
+                           + ".authorizations-paused")
+    # Audit log recorded the decisions with attribution.
+    log = open(sentinel + ".log").read()
+    assert "rollback_refused" in log and "rollback_authorized" in log
+    assert "operator-1" in log
+
+
 # -- A5 / A6' / A10: resolution authority, evidence, audit ---------------
 
 def test_a5_resolution_authority(tmp_path):
@@ -471,6 +546,20 @@ def test_a6_evidence_states_absence_is_unknown(tmp_path):
                   handler_journal_executed=False,
                   processor_receipt_present=False), "UNKNOWN"),
         (Evidence(evidence_unavailable=True), "UNKNOWN"),
+        # A6 mixed evidence: a required source unavailable alongside
+        # ANY disposition claim stays UNKNOWN -- the classifier
+        # enforces the unavailability flag itself.
+        (Evidence(evidence_unavailable=True,
+                  ledger_row_present=True), "UNKNOWN"),
+        (Evidence(evidence_unavailable=True,
+                  processor_receipt_present=True), "UNKNOWN"),
+        (Evidence(evidence_unavailable=True,
+                  affirmative_not_executed_record=True), "UNKNOWN"),
+        (Evidence(evidence_unavailable=True,
+                  processor_attestation_no_payment_final=True), "UNKNOWN"),
+        (Evidence(evidence_unavailable=True,
+                  ledger_row_present=True,
+                  processor_receipt_present=True), "UNKNOWN"),
         (Evidence(conflicting=True, ledger_row_present=True), "UNKNOWN"),
         (Evidence(ledger_row_present=True,
                    affirmative_not_executed_record=True), "UNKNOWN"),
@@ -501,6 +590,22 @@ def test_a6_evidence_states_absence_is_unknown(tmp_path):
                      "CONFIRM_NOT_EXECUTED", "journal:empty", "no record",
                      evidence=Evidence(handler_journal_executed=False,
                                        ledger_row_present=False))
+    assert gate.state_of("client-a", "unknown-000001") == "UNKNOWN"
+    # Mixed evidence through resolve(): unavailable required source
+    # defeats even an affirmative disposition claim.
+    with pytest.raises(ValueError):
+        gate.resolve("client-a", "unknown-000001", "operator-1",
+                     "CONFIRM_NOT_EXECUTED", "attestation:final-7",
+                     "final, but processor source unavailable",
+                     evidence=Evidence(
+                         evidence_unavailable=True,
+                         processor_attestation_no_payment_final=True))
+    with pytest.raises(ValueError):
+        gate.resolve("client-a", "unknown-000001", "operator-1",
+                     "CONFIRM_COMMITTED_LOCAL", "ledger:seq-1",
+                     "row claimed, ledger source unavailable",
+                     evidence=Evidence(evidence_unavailable=True,
+                                       ledger_row_present=True))
     assert gate.state_of("client-a", "unknown-000001") == "UNKNOWN"
     resolved = gate.resolve(
         "client-a", "unknown-000001", "operator-1",
