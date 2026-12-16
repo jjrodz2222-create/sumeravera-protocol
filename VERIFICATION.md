@@ -14,3 +14,20 @@
 * **Adversarial Replay Test:** 100% interception rate (Second-pass replay attempts returned `DROP`)
 
 *Verified locally on standard Linux/Crostini edge workspace.*
+
+## Replay gate v3 verification (2026-12-16, review branch)
+
+`tests/test_replay_gate_v3.py` (20 tests, both repos) asserts
+acceptance A1–A13 with A3'/A4'/A6' revised: kill-between-commits
+subprocess (SIGKILL before PENDING / after PENDING / after handler),
+UNKNOWN surviving retention expiry + restart, only recorded
+resolution clearing, old-path hold enforcement for PENDING and
+UNKNOWN, simulated non-enforcing binary pausing all authorizations,
+resolution allowlist/evidence-ref enforcement, evidence-state
+matrix (absence = UNKNOWN), tombstone and reserved-unresolved
+bounds failing closed without dropping holds, receipt-only retries
+in every state, cross-path payment identity both directions,
+append-only resolution audit, saturation legit rejection measured
+20/20 at cap 10, and flag-default-off with no silent fallback.
+Not claimed: exactly-once execution, multi-process quota/cap
+exactness, processor/downstream behavior, production cap sizing.

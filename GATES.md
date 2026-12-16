@@ -215,3 +215,44 @@ retrieved receipt; every non-CLEAR verdict carries
 `payment_id` and treat a retrieval as no new instruction.
 Processor behavior is unverified; the tests stop at the ledger,
 and actual money movement is not claimed.
+
+## Replay gate v3 — admission + reconciliation (2026-12-16, review branch)
+
+Behind env `SUMERAVERA_REPLAY_GATE_V3` (default off). Flag on, Gate 1
+admission runs through `replay_gate.ReplayGate`: per-client HMAC
+verified before any allocation, identity `(client_id, nonce)` only
+(timestamp signed, never identity), payload-hash bound, durable
+PENDING committed before screening/ledger, replay/hold check before
+quota/capacity, hard cap + per-client quota with no unexpired
+eviction, handler failure burns the nonce (`FAILED`). Flag off is
+the old guardian path plus the same durable hold check whenever a
+hold store is present (injected gate or existing
+`SUMERAVERA_REPLAY_GATE_DB` file); with no store, old behavior is
+unchanged. A simulated non-enforcing rollback binary
+(`SUMERAVERA_REPLAY_SIMULATE_NON_ENFORCING_BINARY=1`) pauses all new
+authorizations while any PENDING/UNKNOWN is unresolved.
+
+PENDING past its handler deadline becomes UNKNOWN: a tombstone
+retained past retention expiry until a recorded operator resolution
+clears it — expiry/time alone never clears, purge never deletes a
+hold. Evidence states are `COMMITTED_LOCAL` (ledger row; local only),
+`EXECUTED_DOWNSTREAM` (processor/consumer receipt), `NOT_EXECUTED`
+(affirmative evidence only — aborted-before-effect record or FINAL
+processor attestation of no such payment_id), and `UNKNOWN`; absent,
+unavailable, or conflicting evidence is UNKNOWN, never
+non-execution. Resolution requires an allowlisted operator (no
+client self-resolution), a mandatory evidence reference and reason,
+and evidence classifying to the claimed state; it is append-only
+(supersede-only). Retries in either mode are receipt-only/held,
+never re-execute, and keep the one durable `payment_id` assigned at
+reservation. Reserved unresolved bound (default 1,000 PENDING+UNKNOWN,
+1,000 UNKNOWN tombstones) fails new admissions closed with
+`reconciliation_backlog` rather than dropping a hold; worst-case
+tombstone storage at defaults is 1,000 × ~512 B ≈ 512,000 B plus one
+small row per resolution. Saturation legit rejection is total while
+full (measured 20/20 at cap 10 in tests); cap sizing needs a measured
+legitimate rate. Limits: at-most-once handler, single-process
+quota/cap counting, Sybil capacity fill bounded not prevented, no
+key rotation/revocation, cross-DB seam mitigated by tombstone +
+ledger `payment_id` UNIQUE, not atomic. Acceptance A1–A13:
+`tests/test_replay_gate_v3.py`.
