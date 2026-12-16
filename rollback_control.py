@@ -42,7 +42,15 @@ enforced independently of the ingress binary being rolled back to:
    prove the handoff completed; without verification release
    refuses (``handoff_not_verified``) and the fence stays up.
    A consumed handoff record is removed so it cannot authorize
-   a later release.
+   a later release. Handoff ownership is exclusive: preflight
+   claims the fence with a one-time handoff token (only its
+   SHA-256 hash is stored); release while owned requires that
+   token (or the post-launch handoff record carrying its hash),
+   so a concurrent release between authorization and launch --
+   without the token -- is refused and the fence stays up.
+   Engagement is fail-closed everywhere: if engaging the fence
+   does not positively succeed, engage/preflight report failure
+   and never authorize, drain, or launch on an empty queue.
 3. Every engage / release / preflight decision is appended as one
    JSON line to ``<sentinel>.log`` with operator attribution.
    Attribution is accountability, not proof.
@@ -64,9 +72,11 @@ current binary paused in the meantime.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
+import secrets
 import subprocess
 import sys
 import time
@@ -114,16 +124,34 @@ def _fence_conn(db_path: str):
     conn.execute(
         "INSERT OR IGNORE INTO replay_admission_fence"
         " (id, engaged, in_flight) VALUES (1, 0, 0)")
+    cols = {r[1] for r in conn.execute(
+        "PRAGMA table_info(replay_admission_fence)")}
+    if "owner_token_hash" not in cols:
+        conn.execute("ALTER TABLE replay_admission_fence"
+                     " ADD COLUMN owner_token_hash TEXT")
     return conn
 
 
-def engage_fence(db_path: str, operator: str, reason: str) -> bool:
+def _token_hash(token: Optional[str]) -> Optional[str]:
+    if not token:
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def engage_fence(db_path: str, operator: str, reason: str,
+                 token: Optional[str] = None) -> bool:
     """Engage the DB admission fence in one write transaction.
 
     Serializes against admission insert / in-flight registration
     transactions in the same store: anything admitted before this
     commits is counted by the drain check; anything after sees
-    the fence and is held. False = store unavailable (fail closed).
+    the fence and is held. False = engagement did NOT positively
+    succeed (store unavailable, write failed, or -- with a token
+    -- the fence is already owned by a different handoff token).
+    Callers must fail closed on False; it is never 'probably up'.
+    With a token, ownership is claimed atomically in the same
+    transaction: an unowned fence is claimed, the same token
+    re-engages, a different owner's fence is refused untouched.
     """
     if not db_path or not os.path.exists(db_path):
         return False
@@ -131,10 +159,23 @@ def engage_fence(db_path: str, operator: str, reason: str) -> bool:
         conn = _fence_conn(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "UPDATE replay_admission_fence SET engaged=1,"
-                " operator=?, reason=?, engaged_at=? WHERE id=1",
-                (operator, reason, time.time()))
+            if token:
+                cur = conn.execute(
+                    "UPDATE replay_admission_fence SET engaged=1,"
+                    " operator=?, reason=?, engaged_at=?,"
+                    " owner_token_hash=?"
+                    " WHERE id=1 AND (owner_token_hash IS NULL"
+                    " OR owner_token_hash=?)",
+                    (operator, reason, time.time(),
+                     _token_hash(token), _token_hash(token)))
+                if cur.rowcount != 1:
+                    conn.execute("ROLLBACK")
+                    return False
+            else:
+                conn.execute(
+                    "UPDATE replay_admission_fence SET engaged=1,"
+                    " operator=?, reason=?, engaged_at=? WHERE id=1",
+                    (operator, reason, time.time()))
             conn.execute("COMMIT")
             return True
         finally:
@@ -157,19 +198,29 @@ def fence_state(db_path: str) -> Optional[dict]:
                 " GROUP BY state").fetchall())
             try:
                 row = conn.execute(
-                    "SELECT engaged, in_flight"
+                    "SELECT engaged, in_flight, owner_token_hash"
                     " FROM replay_admission_fence WHERE id=1").fetchone()
             except sqlite3.Error:
-                row = None  # pre-fence store: not proven fenced
+                try:
+                    row = conn.execute(
+                        "SELECT engaged, in_flight"
+                        " FROM replay_admission_fence"
+                        " WHERE id=1").fetchone()
+                    row = None if row is None else (row[0], row[1], None)
+                except sqlite3.Error:
+                    row = None  # pre-fence store: not proven fenced
             if row is None:
                 return {"engaged": False, "in_flight": 0,
                         "pending": counts.get("PENDING", 0),
                         "unknown": counts.get("UNKNOWN", 0),
-                        "fence_table": False}
+                        "fence_table": False, "owned": False,
+                        "owner_token_hash": None}
             return {"engaged": bool(row[0]), "in_flight": int(row[1]),
                     "pending": counts.get("PENDING", 0),
                     "unknown": counts.get("UNKNOWN", 0),
-                    "fence_table": True}
+                    "fence_table": True,
+                    "owned": row[2] is not None,
+                    "owner_token_hash": row[2]}
         finally:
             conn.close()
     except sqlite3.Error:
@@ -187,7 +238,8 @@ def pause_engaged(sentinel: str) -> bool:
 
 
 def confirm_fence_active(db_path: str,
-                         sentinel: Optional[str] = None) -> dict:
+                         sentinel: Optional[str] = None,
+                         token: Optional[str] = None) -> dict:
     """Explicit read-back that the admission block is ACTIVE.
 
     Both halves must verify independently: the fence row in the
@@ -207,9 +259,14 @@ def confirm_fence_active(db_path: str,
                 sentinel_ok = isinstance(json.load(fh), dict)
         except (OSError, ValueError):
             sentinel_ok = False
-    return {"confirmed": fence_row and sentinel_ok,
+    owner_ok = True
+    if token:
+        owner_ok = bool(state and state.get("owner_token_hash")
+                        == _token_hash(token))
+    return {"confirmed": fence_row and sentinel_ok and owner_ok,
             "fence_row_engaged": fence_row,
-            "sentinel_present": sentinel_ok, "fence": state}
+            "sentinel_present": sentinel_ok,
+            "ownership_confirmed": owner_ok, "fence": state}
 
 
 def default_handoff_record(sentinel: str) -> str:
@@ -235,7 +292,18 @@ def verify_handoff(db_path: str, sentinel: str,
     failed records do not verify.
     """
     if handoff_confirmed:
-        return {"verified": True, "via": "operator_attestation"}
+        attested = {"verified": True, "via": "operator_attestation"}
+        path = default_handoff_record(sentinel)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                record = json.load(fh)
+            if isinstance(record, dict) \
+                    and record.get("db_path") == db_path:
+                attested["owner_token_hash"] = \
+                    record.get("owner_token_hash")
+        except (OSError, ValueError):
+            pass
+        return attested
     path = default_handoff_record(sentinel)
     try:
         with open(path, encoding="utf-8") as fh:
@@ -246,32 +314,62 @@ def verify_handoff(db_path: str, sentinel: str,
             and record.get("exit_code") == 0 \
             and record.get("db_path") == db_path:
         return {"verified": True, "via": "handoff_record",
-                "record": record}
-    return {"verified": False, "via": None}
+                "record": record,
+                "owner_token_hash": record.get("owner_token_hash")}
+    # A record from a finished launch attempt still identifies
+    # the owning handoff for the ownership check, even when it
+    # does not itself verify completion (failed launch).
+    owner_hash = record.get("owner_token_hash") \
+        if isinstance(record, dict) \
+        and record.get("db_path") == db_path else None
+    return {"verified": False, "via": None,
+            "owner_token_hash": owner_hash}
 
 
 def engage_pause(db_path: str, operator: str, reason: str,
-                 sentinel: Optional[str] = None) -> dict:
+                 sentinel: Optional[str] = None,
+                 token: Optional[str] = None) -> dict:
+    """Engage sentinel + fence. Fail-closed: the result reports
+    ``fence_engaged`` from engage_fence's actual outcome -- a
+    failed engagement is never reported as a successful pause.
+    The sentinel is still written (it pauses the current binary
+    in every mode), but ``paused`` is True only when BOTH halves
+    are confirmed active (and owned, when a token is given)."""
     sentinel = sentinel or default_sentinel(db_path)
-    engage_fence(db_path, operator, reason)
+    fence_engaged = engage_fence(db_path, operator, reason,
+                                 token=token)
     count = unresolved_count(db_path)
     payload = {"operator": operator, "reason": reason,
                "unresolved": count, "db_path": db_path,
+               "fence_engaged": fence_engaged,
                "engaged_at": time.time()}
     with open(sentinel, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, sort_keys=True)
         fh.write("\n")
-    _append_log(sentinel, {"event": "pause_engaged", **payload})
-    return {"paused": True, "sentinel": sentinel, "unresolved": count,
-            "fence_confirmed":
-                confirm_fence_active(db_path, sentinel)["confirmed"]}
+    _append_log(sentinel, {"event": "pause_engaged"
+                           if fence_engaged else "pause_engage_failed",
+                           **payload})
+    confirmed = confirm_fence_active(
+        db_path, sentinel, token=token)["confirmed"]
+    return {"paused": bool(fence_engaged and confirmed),
+            "fence_engaged": fence_engaged,
+            "sentinel": sentinel, "unresolved": count,
+            "fence_confirmed": confirmed}
 
 
 def release_pause(db_path: str, operator: str,
                   sentinel: Optional[str] = None,
-                  handoff_confirmed: bool = False) -> dict:
-    """Release fence + sentinel only when verifiably empty AND
-    the handoff is verified (record or operator attestation).
+                  handoff_confirmed: bool = False,
+                  handoff_token: Optional[str] = None) -> dict:
+    """Release fence + sentinel only when verifiably empty, the
+    handoff is verified (record or operator attestation), AND --
+    when the fence is owned by a handoff token -- the caller
+    proves ownership with that token (or the post-launch handoff
+    record carrying its hash). A concurrent release between
+    preflight authorization and binary launch, without the
+    token, is refused (``handoff_ownership_mismatch``) inside
+    the same write transaction that would clear the fence, so
+    ownership cannot change between check and clear.
 
     The empty check and the fence clear happen in ONE write
     transaction, so an admission cannot slip between them: it
@@ -306,16 +404,37 @@ def release_pause(db_path: str, operator: str,
                     " WHERE state IN ('PENDING','UNKNOWN')"
                     " GROUP BY state").fetchall())
                 row = conn.execute(
-                    "SELECT engaged, in_flight"
+                    "SELECT engaged, in_flight, owner_token_hash"
                     " FROM replay_admission_fence WHERE id=1").fetchone()
                 state = {"engaged": bool(row[0]),
                          "in_flight": int(row[1]),
                          "pending": counts.get("PENDING", 0),
-                         "unknown": counts.get("UNKNOWN", 0)}
+                         "unknown": counts.get("UNKNOWN", 0),
+                         "owned": row[2] is not None,
+                         "owner_token_hash": row[2]}
+                presented = _token_hash(handoff_token) \
+                    or handoff.get("owner_token_hash")
+                if row[2] is not None and presented != row[2]:
+                    conn.execute("ROLLBACK")
+                    unresolved = state["pending"] + state["unknown"]
+                    _append_log(
+                        sentinel,
+                        {"event": "pause_release_refused",
+                         "operator": operator,
+                         "reason": "handoff_ownership_mismatch",
+                         "unresolved": unresolved, "fence": state,
+                         "db_path": db_path})
+                    return {"paused": pause_engaged(sentinel),
+                            "released": False,
+                            "reason": "handoff_ownership_mismatch",
+                            "sentinel": sentinel,
+                            "unresolved": unresolved,
+                            "fence": state, "handoff": handoff}
                 if state["pending"] == 0 and state["unknown"] == 0 \
                         and state["in_flight"] == 0:
                     conn.execute(
                         "UPDATE replay_admission_fence SET engaged=0,"
+                        " owner_token_hash=NULL,"
                         " operator=?, reason='released', engaged_at=?"
                         " WHERE id=1", (operator, time.time()))
                     cleared = True
@@ -351,7 +470,8 @@ def release_pause(db_path: str, operator: str,
 
 def preflight(db_path: str, operator: str,
               sentinel: Optional[str] = None,
-              drain_timeout_seconds: float = 30.0) -> dict:
+              drain_timeout_seconds: float = 30.0,
+              handoff_token: Optional[str] = None) -> dict:
     """Fence admissions, drain, then authorize a rollback launch.
 
     Sequence (no check-then-launch window):
@@ -365,10 +485,38 @@ def preflight(db_path: str, operator: str,
        is confirmed (release_pause, verifiably empty).
     """
     sentinel = sentinel or default_sentinel(db_path)
-    engage_pause(db_path, operator,
-                 "rollback preflight: admission fence engaged",
-                 sentinel=sentinel)
-    confirmation = confirm_fence_active(db_path, sentinel)
+    # Exclusive handoff ownership: claim the fence with a token
+    # (generated unless the operator re-presents the token from
+    # an earlier refused preflight). Release while owned
+    # requires this token, closing the concurrent-release window
+    # between authorization and launch. The token is returned
+    # to the caller only; the store keeps its hash.
+    token = handoff_token or secrets.token_hex(32)
+    engaged = engage_pause(
+        db_path, operator,
+        "rollback preflight: admission fence engaged",
+        sentinel=sentinel, token=token)
+    if not engaged["fence_engaged"]:
+        # Engagement did not positively succeed -- store
+        # unavailable, write failed on a readable table, or the
+        # fence is owned by another handoff. Fail closed BEFORE
+        # any drain: an empty queue never authorizes launch.
+        state = fence_state(db_path)
+        reason = "handoff_already_owned" if state and state.get(
+            "owned") and state.get("owner_token_hash") \
+            != _token_hash(token) else \
+            "store_unavailable" if state is None else \
+            "fence_not_confirmed"
+        _append_log(sentinel, {"event": "rollback_refused",
+                               "operator": operator,
+                               "unresolved": None, "reason": reason,
+                               "db_path": db_path})
+        return {"authorized": False, "unresolved": None,
+                "reason": reason, "sentinel": sentinel,
+                "fence": state, "fence_confirmed": False,
+                "handoff_token": token}
+    confirmation = confirm_fence_active(db_path, sentinel,
+                                        token=token)
     if not confirmation["confirmed"]:
         # The block could not be read back as active (store
         # missing/unreadable, fence row not engaged, sentinel
@@ -385,7 +533,8 @@ def preflight(db_path: str, operator: str,
                                "db_path": db_path})
         return {"authorized": False, "unresolved": None,
                 "reason": reason, "sentinel": sentinel,
-                "fence": state, "fence_confirmed": False}
+                "fence": state, "fence_confirmed": False,
+                "handoff_token": token}
     state = fence_state(db_path)
     if state is None or not state.get("fence_table", False):
         # engage_pause already tried the fence; if the store is
@@ -401,7 +550,8 @@ def preflight(db_path: str, operator: str,
                                    "db_path": db_path})
             return {"authorized": False, "unresolved": None,
                     "reason": "store_unavailable",
-                    "sentinel": sentinel, "fence": state}
+                    "sentinel": sentinel, "fence": state,
+                    "handoff_token": token}
     deadline = time.time() + max(0.0, drain_timeout_seconds)
     while True:
         state = fence_state(db_path)
@@ -411,10 +561,19 @@ def preflight(db_path: str, operator: str,
         if state["unknown"] > 0:
             reason = "unresolved_holds"
             break
+        if not state.get("engaged") or state.get(
+                "owner_token_hash") != _token_hash(token):
+            # Fence dropped or ownership lost mid-drain: the
+            # block this preflight claimed is no longer proven
+            # up. Refuse; never authorize on a stale claim.
+            reason = "fence_not_confirmed"
+            break
         if state["pending"] == 0 and state["in_flight"] == 0:
             # Final explicit confirmation, immediately before
-            # authorizing launch: block read back ACTIVE.
-            confirmation = confirm_fence_active(db_path, sentinel)
+            # authorizing launch: block read back ACTIVE and
+            # still owned by this handoff token.
+            confirmation = confirm_fence_active(db_path, sentinel,
+                                                token=token)
             if not confirmation["confirmed"]:
                 _append_log(sentinel,
                             {"event": "rollback_refused",
@@ -425,7 +584,8 @@ def preflight(db_path: str, operator: str,
                 return {"authorized": False, "unresolved": 0,
                         "reason": "fence_not_confirmed",
                         "sentinel": sentinel, "fence": state,
-                        "fence_confirmed": False}
+                        "fence_confirmed": False,
+                        "handoff_token": token}
             _append_log(sentinel, {"event": "rollback_authorized",
                                    "operator": operator,
                                    "unresolved": 0, "fence": state,
@@ -433,7 +593,8 @@ def preflight(db_path: str, operator: str,
                                    "db_path": db_path})
             return {"authorized": True, "unresolved": 0,
                     "sentinel": sentinel, "fence": state,
-                    "fence_confirmed": True}
+                    "fence_confirmed": True,
+                    "handoff_token": token}
         if time.time() >= deadline:
             reason = "drain_timeout"
             break
@@ -446,7 +607,8 @@ def preflight(db_path: str, operator: str,
                            "reason": reason, "fence": state,
                            "db_path": db_path})
     return {"authorized": False, "unresolved": unresolved,
-            "reason": reason, "sentinel": sentinel, "fence": state}
+            "reason": reason, "sentinel": sentinel, "fence": state,
+            "handoff_token": token}
 
 
 def status(db_path: str, sentinel: Optional[str] = None) -> dict:
@@ -474,8 +636,14 @@ def main(argv=None) -> int:
             p.add_argument("--handoff-confirmed", action="store_true",
                            help="operator attestation that the"
                                 " rollback handoff is complete")
+            p.add_argument("--handoff-token", default=None,
+                           help="handoff token printed by preflight;"
+                                " required to release an owned fence")
         if name == "preflight":
             p.add_argument("--drain-timeout", type=float, default=30.0)
+            p.add_argument("--handoff-token", default=None,
+                           help="re-present the token from an earlier"
+                                " refused preflight to resume it")
             p.add_argument("--exec", nargs=argparse.REMAINDER,
                            default=None,
                            help="rollback command, launched only if"
@@ -485,28 +653,47 @@ def main(argv=None) -> int:
         print(json.dumps(status(args.db, args.sentinel), sort_keys=True))
         return EXIT_AUTHORIZED
     if args.command == "engage":
-        print(json.dumps(engage_pause(args.db, args.operator,
-                                      args.reason, args.sentinel),
-                         sort_keys=True))
-        return EXIT_AUTHORIZED
+        token = secrets.token_hex(32)
+        result = engage_pause(args.db, args.operator, args.reason,
+                              args.sentinel, token=token)
+        result["handoff_token"] = token
+        print(json.dumps(result, sort_keys=True))
+        return EXIT_AUTHORIZED if result["paused"] else EXIT_REFUSED
     if args.command == "release":
         result = release_pause(args.db, args.operator, args.sentinel,
-                               handoff_confirmed=args.handoff_confirmed)
+                               handoff_confirmed=args.handoff_confirmed,
+                               handoff_token=args.handoff_token)
         print(json.dumps(result, sort_keys=True))
         return EXIT_AUTHORIZED if result["released"] else EXIT_REFUSED
     result = preflight(args.db, args.operator, args.sentinel,
-                       drain_timeout_seconds=args.drain_timeout)
+                       drain_timeout_seconds=args.drain_timeout,
+                       handoff_token=args.handoff_token)
     print(json.dumps(result, sort_keys=True))
     if not result["authorized"]:
         return EXIT_REFUSED  # rollback command is never launched
     if args.exec:
         sentinel = args.sentinel or default_sentinel(args.db)
+        # Serialized launch check: fence read back ACTIVE and
+        # still owned by this handoff immediately before launch.
+        # A concurrent release without the token was refused in
+        # its own transaction, so ownership here is exclusive.
+        confirmation = confirm_fence_active(
+            args.db, sentinel, token=result["handoff_token"])
+        if not confirmation["confirmed"]:
+            _append_log(sentinel,
+                        {"event": "rollback_refused",
+                         "operator": args.operator,
+                         "reason": "fence_not_confirmed_at_launch",
+                         "fence_confirmation": confirmation,
+                         "db_path": args.db})
+            return EXIT_REFUSED
         returncode = subprocess.run(args.exec).returncode
         write_handoff_record(sentinel, {
             "operator": args.operator, "db_path": args.db,
             "command": args.exec, "exit_code": returncode,
             "completed": returncode == 0, "at": time.time(),
-            "fence_confirmed_at_launch": result["fence_confirmed"]})
+            "owner_token_hash": _token_hash(result["handoff_token"]),
+            "fence_confirmed_at_launch": True})
         return returncode
     return EXIT_AUTHORIZED
 

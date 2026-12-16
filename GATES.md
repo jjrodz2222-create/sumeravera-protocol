@@ -256,7 +256,20 @@ AND the handoff is verified -- the handoff record written by
 `preflight --exec` on exit 0, or explicit operator attestation
 (`release --handoff-confirmed`); without verification release
 refuses (`handoff_not_verified`), and a consumed handoff record
-is removed. Every decision is logged with operator attribution.
+is removed. Handoff ownership is exclusive: preflight claims the
+fence with a one-time token (only its SHA-256 hash is stored);
+release while owned requires that token (`release
+--handoff-token`, printed by preflight) or the post-launch
+handoff record carrying its hash, checked inside the clearing
+transaction -- a concurrent release between authorization and
+launch without the token refuses
+(`handoff_ownership_mismatch`), and a second preflight cannot
+steal ownership (`handoff_already_owned`). Engagement is
+fail-closed everywhere: a failed fence engagement (including a
+write failure on a readable store) is reported as failure and
+preflight refuses before drain -- an empty queue never
+authorizes launch. Every decision is logged with operator
+attribution.
 
 PENDING past its handler deadline becomes UNKNOWN: a tombstone
 retained past retention expiry until a recorded operator resolution

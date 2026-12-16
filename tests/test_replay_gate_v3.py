@@ -20,6 +20,7 @@ A12's measured saturation rejection and stated storage bound are
 asserted in test_a12.
 """
 import hashlib
+import json
 import hmac
 import os
 import sqlite3
@@ -459,6 +460,7 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
     # pause sentinel engaged.
     refused = subprocess.run(cmd, capture_output=True, text=True)
     assert refused.returncode == rollback_control.EXIT_REFUSED, refused
+    refused_token = json.loads(refused.stdout)["handoff_token"]
     assert not marker.exists()
     sentinel = rollback_control.default_sentinel(db)
     assert os.path.exists(sentinel)
@@ -480,7 +482,7 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
     conn.close()
 
     # Release is refused while the hold is unresolved.
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=refused_token)["released"] \
         is False
     assert os.path.exists(sentinel)
 
@@ -490,7 +492,7 @@ def test_rollback_control_actual_rollback_preflight(tmp_path, monkeypatch):
                   "CONFIRM_NOT_EXECUTED", "handler-journal:abort-1",
                   "aborted before effect",
                   evidence=Evidence(affirmative_not_executed_record=True))
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=refused_token)["released"] \
         is True
     assert not os.path.exists(sentinel)
     allowed = subprocess.run(cmd, capture_output=True, text=True)
@@ -547,7 +549,7 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     conn.close()
 
     # 3. Release only verifiably empty; then admissions flow again.
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=ok["handoff_token"])["released"] \
         is True
     assert store.fence_engaged() is False
     admitted = req(store, clock, nonce="fence-race-001", ts=time.time())
@@ -562,12 +564,12 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     assert refused["authorized"] is False
     assert refused["reason"] == "drain_timeout"
     assert refused["fence"]["in_flight"] == 1
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=refused["handoff_token"])["released"] \
         is False
     # New admissions are fenced while the in-flight one drains.
     assert store.begin_external_admission() is False
     store.end_external_admission()
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=refused["handoff_token"])["released"] \
         is True
 
     # 5. PENDING reservation drains the same way: preflight waits/
@@ -582,12 +584,12 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     assert refused2["reason"] == "drain_timeout"
     assert refused2["fence"]["pending"] == 1
     store.complete("client-a", "fence-pend-001", ok=True)
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=refused2["handoff_token"])["released"] \
         is True
     ok2 = rollback_control.preflight(db, "operator-1",
                                      drain_timeout_seconds=1.0)
     assert ok2["authorized"] is True and store.fence_engaged() is True
-    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)["released"] \
+    assert rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=ok2["handoff_token"])["released"] \
         is True
 
     # 6. Concurrent admissions racing the fence: every admission
@@ -619,7 +621,7 @@ def test_rollback_admission_fencing_race_closed(tmp_path):
     state = rollback_control.fence_state(db)
     assert state["pending"] + state["unknown"] == \
         (store.unresolved_count() or 0)
-    rollback_control.release_pause(db, "operator-1", handoff_confirmed=True)
+    rollback_control.release_pause(db, "operator-1", handoff_confirmed=True, handoff_token=raced["handoff_token"])
 
 
 def test_rollback_fence_confirmation_and_handoff_verification(
@@ -653,7 +655,8 @@ def test_rollback_fence_confirmation_and_handoff_verification(
     assert os.path.exists(sentinel)
     # Operator attestation verifies the handoff; release succeeds.
     attested = rollback_control.release_pause(
-        db, "operator-1", handoff_confirmed=True)
+        db, "operator-1", handoff_confirmed=True,
+        handoff_token=ok["handoff_token"])
     assert attested["released"] is True
     assert attested["handoff"]["via"] == "operator_attestation"
     assert store.fence_engaged() is False
@@ -688,12 +691,13 @@ def test_rollback_fence_confirmation_and_handoff_verification(
     assert via_record["released"] is True
     assert via_record["handoff"]["via"] == "handoff_record"
     assert not os.path.exists(record)
-    rollback_control.preflight(db, "operator-1",
-                               drain_timeout_seconds=1.0)
+    again = rollback_control.preflight(db, "operator-1",
+                                       drain_timeout_seconds=1.0)
     assert rollback_control.release_pause(db, "operator-1")[
         "reason"] == "handoff_not_verified"
     assert rollback_control.release_pause(
-        db, "operator-1", handoff_confirmed=True)["released"] is True
+        db, "operator-1", handoff_confirmed=True,
+        handoff_token=again["handoff_token"])["released"] is True
 
     # 5. Failed launch (exit != 0) records completed=False and
     # does NOT verify the handoff for release.
@@ -707,6 +711,101 @@ def test_rollback_fence_confirmation_and_handoff_verification(
     assert store.fence_engaged() is True
     assert rollback_control.release_pause(
         db, "operator-1", handoff_confirmed=True)["released"] is True
+
+
+def test_rollback_handoff_ownership_and_failed_engagement(tmp_path):
+    """DI Dec 16: engage_pause must not ignore a failed fence
+    engagement, preflight must require engaged=True including
+    through drain, and a concurrent release between authorization
+    and launch must be refused without the exclusive handoff
+    token."""
+    import rollback_control
+    clock = Clock(time.time())
+    store, _ = make_gate(tmp_path, clock=clock)
+    db = str(tmp_path / "gate.db")
+    sentinel = rollback_control.default_sentinel(db)
+
+    # 1. Failed engagement on a READABLE store: a trigger aborts
+    # every fence UPDATE, so engage_fence returns False while the
+    # table reads fine and the queue is empty. engage_pause must
+    # report failure (not paused), and preflight must refuse
+    # before drain/launch -- empty queue proves nothing.
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TRIGGER fence_write_block BEFORE UPDATE"
+        " ON replay_admission_fence"
+        " BEGIN SELECT RAISE(ABORT, 'fence write blocked'); END")
+    conn.commit(); conn.close()
+    engaged = rollback_control.engage_pause(db, "operator-1", "test")
+    assert engaged["fence_engaged"] is False
+    assert engaged["paused"] is False
+    assert engaged["fence_confirmed"] is False
+    refused = rollback_control.preflight(db, "operator-1",
+                                         drain_timeout_seconds=1.0)
+    assert refused["authorized"] is False
+    assert refused["reason"] == "fence_not_confirmed"
+    assert store.fence_engaged() is False
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TRIGGER fence_write_block")
+    conn.commit(); conn.close()
+    # Sentinel from the failed engage releases cleanly (unowned).
+    assert rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True)["released"] is True
+
+    # 2. Exclusive ownership: preflight authorizes and owns the
+    # fence. Concurrent releases -- no token, wrong token, many
+    # threads at once, all with attestation -- are ALL refused
+    # and the fence stays up through the launch window.
+    ok = rollback_control.preflight(db, "operator-1",
+                                    drain_timeout_seconds=1.0)
+    assert ok["authorized"] is True
+    token = ok["handoff_token"]
+    assert token and token not in open(sentinel).read()
+    for bad in (None, "wrong-token"):
+        r = rollback_control.release_pause(
+            db, "operator-2", handoff_confirmed=True,
+            handoff_token=bad)
+        assert r["released"] is False
+        assert r["reason"] == "handoff_ownership_mismatch"
+    results = []
+    def concurrent_release():
+        results.append(rollback_control.release_pause(
+            db, "operator-2", handoff_confirmed=True))
+    threads = [threading.Thread(target=concurrent_release)
+               for _ in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert all(r["released"] is False for r in results)
+    assert store.fence_engaged() is True
+    assert os.path.exists(sentinel)
+    # Admissions still held: no launch window opened.
+    held = req(store, clock, nonce="own-race-001", ts=time.time())
+    assert held.decision is Decision.REJECT_DEPENDENCY, held
+
+    # 3. A second preflight cannot steal ownership; re-presenting
+    # the owner's token resumes the same handoff.
+    steal = rollback_control.preflight(db, "operator-2",
+                                       drain_timeout_seconds=1.0)
+    assert steal["authorized"] is False
+    assert steal["reason"] == "handoff_already_owned"
+    resumed = rollback_control.preflight(
+        db, "operator-1", drain_timeout_seconds=1.0,
+        handoff_token=token)
+    assert resumed["authorized"] is True
+
+    # 4. Only the token holder releases; afterwards ownership is
+    # cleared and admissions flow again.
+    done = rollback_control.release_pause(
+        db, "operator-1", handoff_confirmed=True,
+        handoff_token=token)
+    assert done["released"] is True
+    assert store.fence_engaged() is False
+    assert rollback_control.fence_state(db)["owned"] is False
+    admitted = req(store, clock, nonce="own-race-001",
+                   ts=time.time())
+    assert admitted.decision is Decision.ADMITTED, admitted
 
 
 # -- A5 / A6' / A10: resolution authority, evidence, audit ---------------
